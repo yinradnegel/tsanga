@@ -1,0 +1,16 @@
+.directory
+config.local.conf
+core/target/
+weights/*.gguf
+plugins/
+run/*
+!run/.gitkeep
+data/traces/*
+!data/traces/.gitkeep
+data/backups/*
+!data/backups/.gitkeep
+data/verified/*
+!data/verified/.gitkeep
+capsules/*.cap
+/ai_core
+/tsanga
