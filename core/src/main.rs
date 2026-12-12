@@ -20,7 +20,7 @@ use abi::bus::{self, BusEvent, EventBus};
 use abi::capabilities::Capabilities;
 use abi::{CoreResult, ThinkingGear};
 use brain::BrainEngine;
-use cli::PatchOptions;
+use hands::pipeline::{self, PatchOptions};
 use config::Config;
 
 enum Action {
@@ -259,6 +259,7 @@ fn run() -> CoreResult<()> {
     let mut bundle = capsule::SessionBundle::init(&cfg, &args.capsules, args.project_dir.as_deref())?;
     let two_phase_patch = args.patch_mode
         && !matches!(args.gear_override, Some(ThinkingGear::Fast))
+        && matches!(cfg.api_compat, config::ApiCompat::Llama)
         && cfg.thinking_param.is_some();
     let patch_opts = PatchOptions {
         two_phase: two_phase_patch,
@@ -284,13 +285,14 @@ fn run() -> CoreResult<()> {
     match args.action {
         Action::Once(prompt) => {
             let st = if args.patch_mode {
-                cli::run_patch_verified(&engine, &mut bus, &cfg, &mut bundle, &patch_opts, &cancel, &prompt)?
+                pipeline::run_patch_verified(&engine, &mut bus, &cfg, &mut bundle, &patch_opts, &cancel, &prompt)?
             } else {
                 let prep = bundle.prepare_turn(&prompt, false)?;
                 let tctx = cli::TurnContext {
                     system_prefix: prep.system_override.as_deref(),
                     context_tail: prep.context_tail.as_deref(),
                     grammar: None,
+                    pin_context_in_history: false,
                 };
                 let mut history = Vec::new();
                 let (st, _) = cli::run_turn(&engine, &mut bus, &cfg, &mut history, gear, &cancel, &tctx, &prompt, true)?;

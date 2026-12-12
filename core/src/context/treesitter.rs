@@ -68,7 +68,7 @@ pub fn extract_symbols(kind: LangKind, source: &str) -> Vec<String> {
 }
 
 fn collect_node(kind: LangKind, node: Node<'_>, src: &str, depth: usize, out: &mut Vec<String>) {
-    let indent = if depth > 0 { "  " } else { "" };
+    let indent = "  ".repeat(depth.min(4));
     let k = node.kind();
     let start_line = node.start_position().row + 1;
     let end_line = node.end_position().row + 1;
@@ -107,6 +107,18 @@ fn collect_node(kind: LangKind, node: Node<'_>, src: &str, depth: usize, out: &m
         LangKind::Rust => match k {
             "struct_item" | "enum_item" | "trait_item" | "type_item" => {
                 out.push(format!("{indent}{} [L{start_line}-L{end_line}]", first_line(node_slice(node, src))));
+                return;
+            }
+            "const_item" | "static_item" if depth == 0 => {
+                out.push(format!("{indent}{}", first_line(node_slice(node, src))));
+                return;
+            }
+            "mod_item" => {
+                let sig = header_before_body(node, src);
+                out.push(format!("{indent}{sig} [L{start_line}-L{end_line}]"));
+                if let Some(body) = node.child_by_field_name("body") {
+                    recurse_children(kind, body, src, depth + 1, out);
+                }
                 return;
             }
             "impl_item" => {
@@ -187,10 +199,12 @@ mod tests {
 
     #[test]
     fn extracts_rust_and_python_signatures() {
-        let rs = "pub struct Engine { x: i32 }\nimpl Engine {\n    pub fn step(&mut self) -> bool { true }\n}\n";
+        let rs = "pub const VER: u32 = 1;\npub struct Engine { x: i32 }\nimpl Engine {\n    pub fn step(&mut self) -> bool { true }\n}\nmod tests {\n    fn check() {}\n}\n";
         let rs_syms = extract_symbols(LangKind::Rust, rs);
         assert!(rs_syms.iter().any(|s| s.contains("pub struct Engine")));
+        assert!(rs_syms.iter().any(|s| s.contains("pub const VER")));
         assert!(rs_syms.iter().any(|s| s.contains("pub fn step(&mut self) -> bool")));
+        assert!(rs_syms.iter().any(|s| s.contains("mod tests")));
 
         let py = "class Rig:\n    def apply(self, name: str) -> None:\n        pass\n";
         let py_syms = extract_symbols(LangKind::Python, py);

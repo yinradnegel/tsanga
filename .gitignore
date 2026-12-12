@@ -2,7 +2,8 @@
 config.local.conf
 core/target/
 weights/*.gguf
-plugins/
+plugins/*
+!plugins/.gitkeep
 run/*
 !run/.gitkeep
 data/traces/*
@@ -12,5 +13,6 @@ data/backups/*
 data/verified/*
 !data/verified/.gitkeep
 capsules/*.cap
+!capsules/.gitkeep
 /ai_core
 /tsanga

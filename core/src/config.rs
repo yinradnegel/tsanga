@@ -4,6 +4,12 @@ use std::path::{Path, PathBuf};
 
 use crate::abi::{CoreResult, ThinkingGear};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiCompat {
+    Llama,
+    OpenAi,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub root: PathBuf,
@@ -16,6 +22,8 @@ pub struct Config {
     pub verified_dir: PathBuf,
     pub backups_dir: PathBuf,
     pub capsules_dir: PathBuf,
+    pub ignore_dirs: Vec<String>,
+    pub api_compat: ApiCompat,
     pub max_traces: usize,
     pub max_repair_attempts: usize,
     pub startup_timeout_secs: u64,
@@ -70,6 +78,8 @@ impl Config {
             verified_dir: root.join("data/verified"),
             backups_dir: root.join("data/backups"),
             capsules_dir: root.join("capsules"),
+            ignore_dirs: ["target", "build", "dist", "node_modules", "__pycache__"].into_iter().map(str::to_string).collect(),
+            api_compat: ApiCompat::Llama,
             max_traces: 20,
             max_repair_attempts: 3,
             startup_timeout_secs: 60,
@@ -130,6 +140,16 @@ impl Config {
                 "verified_dir" => self.verified_dir = resolve_path(&self.root, val),
                 "backups_dir" => self.backups_dir = resolve_path(&self.root, val),
                 "capsules_dir" => self.capsules_dir = resolve_path(&self.root, val),
+                "ignore_dirs" => {
+                    self.ignore_dirs = val.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+                }
+                "api_compat" => {
+                    self.api_compat = match val {
+                        "llama" => ApiCompat::Llama,
+                        "openai" => ApiCompat::OpenAi,
+                        _ => return Err(format!("config line {}: api_compat must be llama or openai", idx + 1)),
+                    };
+                }
                 "max_traces" => self.max_traces = parse_num(val, key, idx + 1)?,
                 "max_repair_attempts" => self.max_repair_attempts = parse_num(val, key, idx + 1)?,
                 "startup_timeout_secs" => self.startup_timeout_secs = parse_num(val, key, idx + 1)?,

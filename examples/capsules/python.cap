@@ -1,0 +1,13 @@
+name = python
+extensions = py
+sandbox_exts = py,toml
+sandbox_files = pyproject.toml
+func_prefix = def
+inherit_prefix = class
+comment_prefix = #
+self_keyword = self
+decl_keywords = def,class
+oracle_cmd = {tool:python} -m py_compile {file}
+oracle_per_file_ext = py
+oracle_errors = SyntaxError:,IndentationError:,TabError:
+system_rules = Write clean typed Python 3 code with 4-space indentation.

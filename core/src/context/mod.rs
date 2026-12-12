@@ -25,6 +25,7 @@ pub struct ScanRules {
     pub meta_specs: Vec<MetaFileSpec>,
     pub func_prefixes: Vec<String>,
     pub inherit_prefixes: Vec<String>,
+    pub ignore_dirs: Vec<String>,
 }
 
 impl Default for ScanRules {
@@ -39,6 +40,7 @@ impl Default for ScanRules {
             meta_specs: Vec::new(),
             func_prefixes: vec!["func ".into(), "fn ".into(), "def ".into()],
             inherit_prefixes: vec!["extends ".into()],
+            ignore_dirs: ["target", "build", "dist", "node_modules", "__pycache__"].into_iter().map(str::to_string).collect(),
         }
     }
 }
@@ -321,15 +323,6 @@ fn extract_refs(symbols: &[String], inherit_prefixes: &[String], raw: &str) -> V
                 }
             }
         }
-        if let Some(pos) = sym.find("type=\"") {
-            let tail = &sym[pos + 6..];
-            if let Some(end) = tail.find('"') {
-                let cls = &tail[..end];
-                if !cls.is_empty() && cls != "Script" {
-                    set.insert(cls.to_string());
-                }
-            }
-        }
     }
     for word in raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
         if word.len() >= 4
@@ -369,7 +362,7 @@ fn walk_dir(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if ft.is_dir() {
-            if is_ignored_dir(&name_str) {
+            if is_ignored_dir(&name_str, &rules.ignore_dirs) {
                 continue;
             }
             walk_dir(root, &path, rules, prev, out)?;
@@ -423,12 +416,8 @@ fn walk_dir(
     Ok(())
 }
 
-fn is_ignored_dir(name: &str) -> bool {
-    name.starts_with('.')
-        || matches!(
-            name,
-            "target" | "build" | "dist" | "node_modules" | "__pycache__"
-        )
+fn is_ignored_dir(name: &str, configured: &[String]) -> bool {
+    name.starts_with('.') || configured.iter().any(|d| d == name)
 }
 
 #[cfg(test)]

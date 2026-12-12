@@ -1,0 +1,22 @@
+{
+  "version": "ExampleSDK 1.0",
+  "singletons": [
+    { "name": "Engine", "type": "Engine" }
+  ],
+  "utility_functions": [
+    { "name": "log_msg", "min_args": 1, "max_args": 255 }
+  ],
+  "classes": [
+    {
+      "name": "Engine",
+      "inherits": "",
+      "methods": [
+        { "name": "tick", "sig": "tick(dt: float) -> void", "min_args": 1, "max_args": 1 }
+      ],
+      "properties": ["fps: int"],
+      "constants": ["MAX_ENTITIES = 4096"],
+      "signals": [],
+      "constructors": []
+    }
+  ]
+}

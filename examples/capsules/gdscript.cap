@@ -1,0 +1,14 @@
+name = gdscript
+extensions = gd
+sandbox_exts = gd,tscn,tres,cfg,godot
+sandbox_files = project.godot
+meta_file = project.godot
+meta_sections = autoload,input
+header_ext = tscn
+header_prefixes = [node ,[ext_resource 
+func_prefix = func
+inherit_prefix = extends
+oracle_cmd = {tool:godot} --headless --path {sandbox} --script res://{file} --check-only --quit
+oracle_per_file_ext = gd
+oracle_errors = SCRIPT ERROR:,Parse Error:,Compile Error:,ERROR:
+system_rules = Write valid Godot 4 typed GDScript. Check InputMap actions via Input.is_action_just_pressed("action") or Input.is_action_pressed("action"). In 3D scenes +Y is up.

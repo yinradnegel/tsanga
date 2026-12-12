@@ -29,6 +29,7 @@ impl Sandbox {
         work_root: &Path,
         allowed_files: &BTreeSet<String>,
         allowed_exts: &BTreeSet<String>,
+        ignore_dirs: &[String],
     ) -> CoreResult<Self> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -47,7 +48,8 @@ impl Sandbox {
         }
 
         if let Some(root) = project_root {
-            copy_project_code(root, root, &dir, allowed_files, &exts)?;
+            let mut copied = 0usize;
+            copy_project_code(root, root, &dir, allowed_files, &exts, ignore_dirs, &mut copied)?;
         }
 
         for s in staged {
@@ -77,11 +79,19 @@ fn copy_project_code(
     sandbox: &Path,
     allowed_files: &BTreeSet<String>,
     allowed_exts: &BTreeSet<String>,
+    ignore_dirs: &[String],
+    copied: &mut usize,
 ) -> CoreResult<()> {
+    if *copied >= 1500 {
+        return Ok(());
+    }
     let Ok(entries) = fs::read_dir(cur) else {
         return Ok(());
     };
     for entry in entries.flatten() {
+        if *copied >= 1500 {
+            break;
+        }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -92,12 +102,10 @@ fn copy_project_code(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if ft.is_dir() {
-            if name_str.starts_with('.')
-                || matches!(name_str.as_ref(), "target" | "build" | "dist" | "node_modules" | "__pycache__")
-            {
+            if name_str.starts_with('.') || ignore_dirs.iter().any(|d| d == name_str.as_ref()) {
                 continue;
             }
-            copy_project_code(root, &path, sandbox, allowed_files, allowed_exts)?;
+            copy_project_code(root, &path, sandbox, allowed_files, allowed_exts, ignore_dirs, copied)?;
         } else if ft.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             let keep = allowed_files.contains(name_str.as_ref()) || allowed_exts.contains(ext);
@@ -115,7 +123,9 @@ fn copy_project_code(
             if let Some(parent) = dst.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            let _ = fs::copy(&path, &dst);
+            if fs::copy(&path, &dst).is_ok() {
+                *copied += 1;
+            }
         }
     }
     Ok(())

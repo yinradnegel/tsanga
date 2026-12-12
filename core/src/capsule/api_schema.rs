@@ -319,6 +319,25 @@ impl ApiSchema {
                 if selected.insert(c.name.clone()) {
                     ordered.push(c.name.clone());
                 }
+                if !keywords.is_empty() {
+                    let mut anc_scored = Vec::new();
+                    for anc in self.class_chain(&c.name).into_iter().skip(1) {
+                        let hits: usize = anc
+                            .methods
+                            .iter()
+                            .filter(|m| keywords.iter().any(|kw| m.name.contains(kw)))
+                            .count();
+                        if hits > 0 {
+                            anc_scored.push((hits, anc.name.clone()));
+                        }
+                    }
+                    anc_scored.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, anc_name) in anc_scored.into_iter().take(2) {
+                        if selected.insert(anc_name.clone()) {
+                            ordered.push(anc_name);
+                        }
+                    }
+                }
             }
         }
 

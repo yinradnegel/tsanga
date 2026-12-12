@@ -1,0 +1,11 @@
+name = blender_py
+extensions = py
+sandbox_exts = py
+func_prefix = def
+comment_prefix = #
+self_keyword = self
+decl_keywords = def,class
+oracle_cmd = {tool:blender} --background --factory-startup --python-exit-code 1 --python {file}
+oracle_per_file_ext = py
+oracle_errors = Traceback,SyntaxError:,AttributeError:,TypeError:,NameError:
+system_rules = Write valid Blender 4/5 bpy Python scripts compatible with headless background execution.

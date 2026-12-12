@@ -1,0 +1,11 @@
+name = rust
+extensions = rs
+sandbox_exts = rs,toml,lock
+sandbox_files = Cargo.toml,Cargo.lock
+func_prefix = fn
+comment_prefix = //
+decl_keywords = fn
+oracle_cmd = {tool:cargo} check --message-format=short
+oracle_trigger_ext = rs
+oracle_errors = error:,error[
+system_rules = Write safe idiomatic Rust code matching existing crate types and signatures.

@@ -1,4 +1,5 @@
 pub mod oracle;
+pub mod pipeline;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -168,6 +169,9 @@ pub fn stage_proposal(
         let mut new_text = lines.join(line_ending);
         if had_trailing_nl && !new_text.is_empty() {
             new_text.push_str(line_ending);
+        }
+        if new_text == old_text {
+            continue;
         }
 
         staged.push(StagedFile {

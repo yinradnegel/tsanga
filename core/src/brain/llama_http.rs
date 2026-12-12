@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::abi::{BrainRequest, BrainResponse, CoreResult, ThinkingGear};
-use crate::config::Config;
+use crate::config::{ApiCompat, Config};
 use crate::platform::{self, LocalEndpoint, WorkerGuard};
 
 const MAX_ACC_BYTES: usize = 16 * 1024 * 1024;
@@ -64,6 +64,7 @@ pub struct LlamaHttpBackend {
     backend_name: String,
     endpoint: LocalEndpoint,
     read_timeout_secs: u64,
+    api_compat: ApiCompat,
     _guard: Option<WorkerGuard>,
 }
 
@@ -81,6 +82,7 @@ impl LlamaHttpBackend {
                 backend_name,
                 endpoint,
                 read_timeout_secs: cfg.read_timeout_secs,
+                api_compat: cfg.api_compat,
                 _guard: None,
             });
         }
@@ -119,6 +121,7 @@ impl LlamaHttpBackend {
                     backend_name,
                     endpoint,
                     read_timeout_secs: cfg.read_timeout_secs,
+                    api_compat: cfg.api_compat,
                     _guard: Some(guard),
                 });
             }
@@ -143,37 +146,7 @@ impl LlamaHttpBackend {
         cancel: &AtomicBool,
         on_chunk: &mut dyn FnMut(&str, bool),
     ) -> CoreResult<BrainResponse> {
-        let mut body = serde_json::json!({
-            "messages": req.messages.iter().map(|m| {
-                serde_json::json!({
-                    "role": m.role.as_str(),
-                    "content": m.content,
-                })
-            }).collect::<Vec<_>>(),
-            "max_tokens": req.max_tokens,
-            "temperature": req.temperature,
-            "top_p": req.top_p,
-            "min_p": req.min_p,
-            "stream": true,
-            "stream_options": { "include_usage": true }
-        });
-
-        let allow_thinking = matches!(req.gear, ThinkingGear::Deep) && req.grammar.is_none();
-        if let Some(param) = &req.thinking_param {
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert(
-                    "chat_template_kwargs".to_string(),
-                    serde_json::json!({
-                        param: allow_thinking
-                    }),
-                );
-            }
-        }
-        if let Some(grammar) = &req.grammar {
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert("grammar".to_string(), serde_json::Value::String(grammar.clone()));
-            }
-        }
+        let body = build_request_json(req, self.api_compat);
 
         let payload = serde_json::to_string(&body)
             .map_err(|e| format!("request serialization failed: {e}"))?;
@@ -197,6 +170,43 @@ impl LlamaHttpBackend {
             on_chunk,
         )
     }
+}
+
+fn build_request_json(req: &BrainRequest, compat: ApiCompat) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "messages": req.messages.iter().map(|m| {
+            serde_json::json!({
+                "role": m.role.as_str(),
+                "content": m.content,
+            })
+        }).collect::<Vec<_>>(),
+        "max_tokens": req.max_tokens,
+        "temperature": req.temperature,
+        "top_p": req.top_p,
+        "stream": true
+    });
+
+    if let Some(obj) = body.as_object_mut() {
+        if matches!(compat, ApiCompat::Llama) {
+            obj.insert("min_p".to_string(), serde_json::json!(req.min_p));
+            obj.insert("stream_options".to_string(), serde_json::json!({ "include_usage": true }));
+            let allow_thinking = matches!(req.gear, ThinkingGear::Deep) && req.grammar.is_none();
+            if let Some(param) = &req.thinking_param {
+                obj.insert(
+                    "chat_template_kwargs".to_string(),
+                    serde_json::json!({ param: allow_thinking }),
+                );
+            }
+        }
+        if let Some(grammar) = &req.grammar {
+            if matches!(compat, ApiCompat::Llama) {
+                obj.insert("grammar".to_string(), serde_json::Value::String(grammar.clone()));
+            } else {
+                obj.insert("response_format".to_string(), serde_json::json!({ "type": "json_object" }));
+            }
+        }
+    }
+    body
 }
 
 fn check_health(endpoint: &LocalEndpoint) -> bool {
@@ -630,5 +640,29 @@ mod tests {
         let resp = decode_http_sse(&mut reader, &cancel, Duration::from_secs(5), &mut |_, _| {}).unwrap();
         assert_eq!(resp.content, "OK");
         assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn openai_compat_omits_llama_specific_fields() {
+        let req = BrainRequest {
+            messages: Vec::new(),
+            gear: ThinkingGear::Fast,
+            max_tokens: 64,
+            temperature: 0.7,
+            top_p: 0.95,
+            min_p: 0.0,
+            thinking_param: Some("enable_thinking".into()),
+            grammar: None,
+        };
+        let v = build_request_json(&req, ApiCompat::OpenAi);
+        assert!(v.get("min_p").is_none());
+        assert!(v.get("stream_options").is_none());
+        assert!(v.get("chat_template_kwargs").is_none());
+
+        let mut req_g = req;
+        req_g.grammar = Some("start: json_str".into());
+        let vg = build_request_json(&req_g, ApiCompat::OpenAi);
+        assert!(vg.get("grammar").is_none());
+        assert_eq!(vg["response_format"]["type"], "json_object");
     }
 }

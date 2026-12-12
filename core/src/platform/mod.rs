@@ -177,7 +177,13 @@ pub fn connect_local(endpoint: &LocalEndpoint, read_timeout_ms: u64) -> CoreResu
             Ok(LocalStream::Unix(s))
         }
         LocalEndpoint::Tcp { host, port } => {
-            let s = TcpStream::connect((host.as_str(), *port))
+            use std::net::ToSocketAddrs;
+            let addr = (host.as_str(), *port)
+                .to_socket_addrs()
+                .map_err(|e| format!("failed to resolve {host}:{port}: {e}"))?
+                .next()
+                .ok_or_else(|| format!("no address resolved for {host}:{port}"))?;
+            let s = TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
                 .map_err(|e| format!("tcp connect error {host}:{port}: {e}"))?;
             let _ = s.set_read_timeout(timeout);
             let _ = s.set_write_timeout(write_timeout);

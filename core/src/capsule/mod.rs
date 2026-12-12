@@ -28,6 +28,8 @@ pub struct LangCapsule {
     pub inherit_prefix: Option<String>,
     pub comment_prefix: Option<String>,
     pub self_keyword: Option<String>,
+    pub annotation_prefix: Option<char>,
+    pub decl_keywords: Vec<String>,
     pub builtin_calls: Vec<String>,
     pub oracle_cmd: Option<String>,
     pub oracle_per_file_ext: Option<String>,
@@ -53,6 +55,8 @@ impl LangCapsule {
             inherit_prefix: None,
             comment_prefix: None,
             self_keyword: None,
+            annotation_prefix: None,
+            decl_keywords: Vec::new(),
             builtin_calls: Vec::new(),
             oracle_cmd: None,
             oracle_per_file_ext: None,
@@ -69,6 +73,7 @@ impl LangCapsule {
                 let val = v.trim();
                 match key {
                     "name" => cap.name = val.to_string(),
+                    "role" => {}
                     "system_rules" => cap.system_rules = val.to_string(),
                     "extensions" => cap.extensions = split_csv(val),
                     "sandbox_exts" => cap.sandbox_exts = split_csv(val),
@@ -81,12 +86,19 @@ impl LangCapsule {
                     "inherit_prefix" => cap.inherit_prefix = (!val.is_empty()).then(|| format!("{val} ")),
                     "comment_prefix" => cap.comment_prefix = (!val.is_empty()).then(|| val.to_string()),
                     "self_keyword" => cap.self_keyword = (!val.is_empty()).then(|| val.to_string()),
+                    "annotation_prefix" => {
+                        cap.annotation_prefix = match val {
+                            "none" | "" => None,
+                            other => other.chars().next(),
+                        };
+                    }
+                    "decl_keywords" => cap.decl_keywords = split_csv(val),
                     "builtin_calls" => cap.builtin_calls = split_csv(val),
                     "oracle_cmd" => cap.oracle_cmd = (!val.is_empty()).then(|| val.to_string()),
                     "oracle_per_file_ext" => cap.oracle_per_file_ext = (!val.is_empty()).then(|| val.to_string()),
                     "oracle_trigger_ext" => cap.oracle_trigger_ext = (!val.is_empty()).then(|| val.to_string()),
                     "oracle_errors" => cap.oracle_errors = split_csv(val),
-                    _ => {}
+                    other => return Err(format!("capsule {}: unknown key '{other}'", path.display())),
                 }
             }
         }
@@ -132,7 +144,10 @@ impl SessionBundle {
         let mut oracles = Vec::new();
         let mut sandbox_exts = BTreeSet::new();
         let mut sandbox_files = BTreeSet::new();
-        let mut scan_rules = ScanRules::default();
+        let mut scan_rules = ScanRules {
+            ignore_dirs: cfg.ignore_dirs.clone(),
+            ..ScanRules::default()
+        };
         let mut custom_code_exts = BTreeSet::new();
         let mut custom_func_prefixes = Vec::new();
         let mut custom_inherit_prefixes = Vec::new();
@@ -188,6 +203,12 @@ impl SessionBundle {
                 }
                 if let Some(sk) = &lc.self_keyword {
                     syntax.self_keyword = sk.clone();
+                }
+                if let Some(ap) = lc.annotation_prefix {
+                    syntax.annotation_prefix = Some(ap);
+                }
+                if !lc.decl_keywords.is_empty() {
+                    syntax.decl_keywords.extend(lc.decl_keywords.clone());
                 }
                 if !lc.builtin_calls.is_empty() {
                     syntax.builtin_calls.extend(lc.builtin_calls.clone());
@@ -338,7 +359,8 @@ impl SessionBundle {
     }
 
     pub fn parse_proposal(&self, raw_json: &str) -> CoreResult<PatchProposal> {
-        serde_json::from_str(raw_json).map_err(|e| format!("invalid patch JSON: {e}"))
+        let cleaned = extract_json_object(raw_json);
+        serde_json::from_str(cleaned).map_err(|e| format!("invalid patch JSON: {e}"))
     }
 
     pub fn verify_proposal_static(&self, proposal: &PatchProposal) -> Vec<String> {
@@ -400,6 +422,21 @@ impl SessionBundle {
     }
 }
 
+fn extract_json_object(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return trimmed;
+    }
+    if let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}') {
+            if end > start {
+                return &trimmed[start..=end];
+            }
+        }
+    }
+    trimmed
+}
+
 pub fn lookup_api_detail(capsules_dir: &Path, class_name: &str) -> CoreResult<String> {
     let entries = fs::read_dir(capsules_dir)
         .map_err(|e| format!("failed to read {}: {e}", capsules_dir.display()))?;
@@ -426,7 +463,7 @@ fn has_line_number_prefix(block: &str) -> bool {
     block.lines().any(|line| {
         if let Some(rest) = line.trim_start().strip_prefix('L') {
             let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-            digits > 0 && rest[digits..].starts_with(':')
+            digits > 0 && (rest[digits..] == *":" || rest[digits..].starts_with(": "))
         } else {
             false
         }
@@ -488,20 +525,20 @@ pub struct PatchEdit {
 }
 
 pub fn build_patch_grammar(files: &[String]) -> String {
-    let file_rule = if files.is_empty() {
-        "json_str".to_string()
+    let (file_rule, edits_rule) = if files.is_empty() {
+        ("json_str".to_string(), "| edit (\",\" edit)*")
     } else {
-        files
+        let rule = files
             .iter()
-            .take(64)
+            .take(128)
             .map(|f| lark_json_string_literal(f))
             .collect::<Vec<_>>()
-            .join(" | ")
+            .join(" | ");
+        (rule, "edit (\",\" edit)*")
     };
     format!(
         "%llguidance {{}}\n\
-         start: \"{{\\\"plan\\\":\" json_str \",\\\"edits\\\":[\" edits_opt \"]}}\"\n\
-         edits_opt: | edit (\",\" edit)*\n\
+         start: \"{{\\\"plan\\\":\" json_str \",\\\"edits\\\":[\" {edits_rule} \"]}}\"\n\
          edit: \"{{\\\"file\\\":\" file_path \",\\\"start_line\\\":\" int_num \",\\\"end_line\\\":\" int_num \",\\\"replace\\\":\" json_str \"}}\"\n\
          file_path: {file_rule}\n\
          int_num: /[1-9][0-9]{{0,4}}/\n\
@@ -529,10 +566,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generates_grammar_and_detects_duplicates_generically() {
+    fn generates_strict_non_empty_grammar_and_validates_caps() {
         let g = build_patch_grammar(&["src/main.rs".into()]);
         assert!(g.starts_with("%llguidance {}"));
         assert!(g.contains("\"\\\"src/main.rs\\\"\""));
+        assert!(g.contains("edit (\",\" edit)*"));
+        assert!(!g.contains("| edit"));
+
+        let extracted = extract_json_object("```json\n{\"plan\":\"p\",\"edits\":[]}\n```");
+        assert_eq!(extracted, "{\"plan\":\"p\",\"edits\":[]}");
 
         let prefixes = vec!["fn ".to_string(), "func ".to_string()];
         let rem = "fn step() {}\n";
@@ -542,5 +584,13 @@ mod tests {
         let nested = "class Inner:\n\tfunc init():\n\t\tpass\n";
         assert!(find_duplicate_defs(nested, "func init():\n\tpass\n", &prefixes).is_empty());
         assert!(has_line_number_prefix("L6: fn step()"));
+
+        let dir = std::env::temp_dir().join(format!("tsanga_cap_bad_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bad_cap = dir.join("bad.cap");
+        fs::write(&bad_cap, "name = test\noracl_cmd = typo\n").unwrap();
+        assert!(LangCapsule::load(&bad_cap, "bad").is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
