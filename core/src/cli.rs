@@ -24,7 +24,8 @@ pub fn print_help() {
          \ttsanga --map <project_dir>                    Print compressed AST RepoMap\n\
          \ttsanga --api <ClassName>                      Inspect class methods/signals/constants\n\
          \ttsanga --replay <file>                        Verify and print an event trace\n\
-         Flags: --project <dir> | --capsule <name> | --patch | --apply | --yes | --fast | --deep | --no-trace | --model <path> | --root <dir>"
+         \ttsanga eval <suite.jsonl> [--out r.json]     Run deterministic benchmark suite\n\
+         Flags: --project <dir> | --capsule <name> | --schema <file|json> | --patch | --apply | --yes | --fast | --deep | --no-trace | --model <path> | --root <dir>"
     );
 }
 
@@ -32,6 +33,7 @@ pub struct TurnContext<'a> {
     pub system_prefix: Option<&'a str>,
     pub context_tail: Option<&'a str>,
     pub grammar: Option<&'a str>,
+    pub json_schema: Option<&'a serde_json::Value>,
     pub pin_context_in_history: bool,
 }
 
@@ -48,9 +50,15 @@ pub fn run_turn(
 ) -> CoreResult<(BrainStats, String)> {
     cancel.store(false, Ordering::Relaxed);
     let tail = tctx.context_tail.filter(|c| !c.is_empty());
-    let prompt_with_ctx = match tail {
-        Some(ctx) => format!("{ctx}\nTask: {prompt}"),
-        None => prompt.to_string(),
+    let schema_hint = tctx
+        .json_schema
+        .and_then(|s| serde_json::to_string(s).ok())
+        .map(|s| format!("Return ONLY valid JSON matching this schema: {s}"));
+    let prompt_with_ctx = match (tail, schema_hint.as_deref()) {
+        (Some(ctx), Some(sh)) => format!("{ctx}\n{sh}\nTask: {prompt}"),
+        (Some(ctx), None) => format!("{ctx}\nTask: {prompt}"),
+        (None, Some(sh)) => format!("{sh}\nTask: {prompt}"),
+        (None, None) => prompt.to_string(),
     };
     let stored_prompt = if tctx.pin_context_in_history {
         prompt_with_ctx.clone()
@@ -84,6 +92,7 @@ pub fn run_turn(
         history,
         gear,
         tctx.grammar.map(str::to_string),
+        tctx.json_schema.cloned(),
     );
     if !tctx.pin_context_in_history && tail.is_some() {
         if let Some(last) = req.messages.last_mut() {
@@ -203,10 +212,12 @@ pub fn run_piped(
             system_prefix: prep.system_override.as_deref(),
             context_tail: prep.context_tail.as_deref(),
             grammar: None,
+            json_schema: bundle.output_schema.as_ref(),
             pin_context_in_history: false,
         };
         let mut history = Vec::new();
-        let (st, _) = run_turn(engine, bus, cfg, &mut history, gear, cancel, &tctx, trimmed, true)?;
+        let (st, content) = run_turn(engine, bus, cfg, &mut history, gear, cancel, &tctx, trimmed, true)?;
+        verify_schema_output(bundle.output_schema.as_ref(), &content)?;
         st
     };
     print_stats_line(&st, bus);
@@ -291,6 +302,7 @@ pub fn run_interactive(
                                 system_prefix: prep.system_override.as_deref(),
                                 context_tail: prep.context_tail.as_deref(),
                                 grammar: None,
+                                json_schema: bundle.output_schema.as_ref(),
                                 pin_context_in_history: false,
                             };
                             match run_turn(engine, bus, cfg, &mut history, gear, cancel, &tctx, &block, true) {
@@ -308,6 +320,7 @@ pub fn run_interactive(
                             system_prefix: prep.system_override.as_deref(),
                             context_tail: prep.context_tail.as_deref(),
                             grammar: None,
+                            json_schema: bundle.output_schema.as_ref(),
                             pin_context_in_history: false,
                         };
                         match run_turn(engine, bus, cfg, &mut history, gear, cancel, &tctx, trimmed, true) {
@@ -348,6 +361,21 @@ fn read_multiline_block(rl: &mut DefaultEditor) -> CoreResult<Option<String>> {
         Ok(None)
     } else {
         Ok(Some(joined))
+    }
+}
+
+pub fn verify_schema_output(schema: Option<&serde_json::Value>, content: &str) -> CoreResult<()> {
+    let Some(s) = schema else {
+        return Ok(());
+    };
+    let clean = crate::capsule::extract_json_object(content);
+    let parsed: serde_json::Value = serde_json::from_str(clean)
+        .map_err(|e| format!("schema check failed (invalid JSON): {e}"))?;
+    let errs = crate::capsule::validate_json_against_schema(&parsed, s);
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("schema check failed: {}", errs.join("; ")))
     }
 }
 

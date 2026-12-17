@@ -35,6 +35,7 @@ pub struct LangCapsule {
     pub oracle_per_file_ext: Option<String>,
     pub oracle_trigger_ext: Option<String>,
     pub oracle_errors: Vec<String>,
+    pub output_schema: Option<String>,
 }
 
 impl LangCapsule {
@@ -62,6 +63,7 @@ impl LangCapsule {
             oracle_per_file_ext: None,
             oracle_trigger_ext: None,
             oracle_errors: Vec::new(),
+            output_schema: None,
         };
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -98,6 +100,7 @@ impl LangCapsule {
                     "oracle_per_file_ext" => cap.oracle_per_file_ext = (!val.is_empty()).then(|| val.to_string()),
                     "oracle_trigger_ext" => cap.oracle_trigger_ext = (!val.is_empty()).then(|| val.to_string()),
                     "oracle_errors" => cap.oracle_errors = split_csv(val),
+                    "output_schema" => cap.output_schema = (!val.is_empty()).then(|| val.to_string()),
                     other => return Err(format!("capsule {}: unknown key '{other}'", path.display())),
                 }
             }
@@ -130,6 +133,7 @@ pub struct SessionBundle {
     func_prefixes: Vec<String>,
     pub loaded_names: Vec<String>,
     pub apis: Vec<ApiSchema>,
+    pub output_schema: Option<serde_json::Value>,
     pub oracles: Vec<OracleSpec>,
     pub sandbox_exts: BTreeSet<String>,
     pub sandbox_files: BTreeSet<String>,
@@ -152,6 +156,7 @@ impl SessionBundle {
         let mut custom_func_prefixes = Vec::new();
         let mut custom_inherit_prefixes = Vec::new();
         let mut syntax = SyntaxRules::default();
+        let mut output_schema: Option<serde_json::Value> = None;
 
         for cap_name in capsule_names {
             let _ = crate::hands::validate_rel_path(cap_name)?;
@@ -213,6 +218,14 @@ impl SessionBundle {
                 if !lc.builtin_calls.is_empty() {
                     syntax.builtin_calls.extend(lc.builtin_calls.clone());
                 }
+                if let Some(schema_ref) = &lc.output_schema {
+                    let sp = crate::config::resolve_path(&cfg.capsules_dir, schema_ref);
+                    let raw_s = fs::read_to_string(&sp)
+                        .map_err(|e| format!("failed to read output_schema {}: {e}", sp.display()))?;
+                    let val: serde_json::Value = serde_json::from_str(&raw_s)
+                        .map_err(|e| format!("invalid JSON in output_schema {}: {e}", sp.display()))?;
+                    output_schema = Some(val);
+                }
                 if let Some(cmd) = &lc.oracle_cmd {
                     oracles.push(OracleSpec {
                         name: lc.name.clone(),
@@ -227,6 +240,7 @@ impl SessionBundle {
 
         if !custom_code_exts.is_empty() {
             scan_rules.code_exts = custom_code_exts;
+            scan_rules.scan_all_text = false;
         }
         if !custom_func_prefixes.is_empty() {
             scan_rules.func_prefixes = custom_func_prefixes.clone();
@@ -255,6 +269,7 @@ impl SessionBundle {
             func_prefixes,
             loaded_names,
             apis,
+            output_schema,
             oracles,
             sandbox_exts,
             sandbox_files,
@@ -422,7 +437,7 @@ impl SessionBundle {
     }
 }
 
-fn extract_json_object(raw: &str) -> &str {
+pub fn extract_json_object(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') {
         return trimmed;
@@ -461,13 +476,77 @@ pub fn lookup_api_detail(capsules_dir: &Path, class_name: &str) -> CoreResult<St
 
 fn has_line_number_prefix(block: &str) -> bool {
     block.lines().any(|line| {
-        if let Some(rest) = line.trim_start().strip_prefix('L') {
-            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-            digits > 0 && (rest[digits..] == *":" || rest[digits..].starts_with(": "))
-        } else {
-            false
+        let Some(rest) = line.trim_start().strip_prefix('L') else {
+            return false;
+        };
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits == 0 {
+            return false;
         }
+        let tail = &rest[digits..];
+        if tail == ":" || tail.starts_with(": ") {
+            return true;
+        }
+        if let Some(after_hash) = tail.strip_prefix('#') {
+            let hex = after_hash.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+            if hex > 0 {
+                let end = &after_hash[hex..];
+                return end == ":" || end.starts_with(": ");
+            }
+        }
+        false
     })
+}
+
+pub fn validate_json_against_schema(val: &serde_json::Value, schema: &serde_json::Value) -> Vec<String> {
+    let mut errs = Vec::new();
+    check_schema_node("$", val, schema, &mut errs);
+    errs
+}
+
+fn check_schema_node(path: &str, val: &serde_json::Value, schema: &serde_json::Value, errs: &mut Vec<String>) {
+    if let Some(expected_ty) = schema.get("type").and_then(|v| v.as_str()) {
+        let ok = match expected_ty {
+            "object" => val.is_object(),
+            "array" => val.is_array(),
+            "string" => val.is_string(),
+            "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
+            "number" => val.is_number(),
+            "boolean" => val.is_boolean(),
+            "null" => val.is_null(),
+            _ => true,
+        };
+        if !ok {
+            errs.push(format!("{path}: expected type '{expected_ty}'"));
+            return;
+        }
+    }
+    if let Some(allowed) = schema.get("enum").and_then(|v| v.as_array()) {
+        if !allowed.iter().any(|a| a == val) {
+            errs.push(format!("{path}: value not in schema enum"));
+        }
+    }
+    if let (Some(obj), Some(req)) = (val.as_object(), schema.get("required").and_then(|v| v.as_array())) {
+        for r in req {
+            if let Some(k) = r.as_str() {
+                if !obj.contains_key(k) {
+                    errs.push(format!("{path}: missing required field '{k}'"));
+                }
+            }
+        }
+    }
+    if let (Some(obj), Some(props)) = (val.as_object(), schema.get("properties").and_then(|v| v.as_object())) {
+        for (k, sub_val) in obj {
+            if let Some(sub_schema) = props.get(k) {
+                check_schema_node(&format!("{path}.{k}"), sub_val, sub_schema, errs);
+            }
+        }
+    }
+    if let (Some(arr), Some(item_schema)) = (val.as_array(), schema.get("items")) {
+        for (i, item) in arr.iter().enumerate() {
+            check_schema_node(&format!("{path}[{i}]"), item, item_schema, errs);
+        }
+    }
 }
 
 fn leading_indent_width(line: &str) -> usize {
@@ -542,7 +621,7 @@ pub fn build_patch_grammar(files: &[String]) -> String {
          edit: \"{{\\\"file\\\":\" file_path \",\\\"start_line\\\":\" int_num \",\\\"end_line\\\":\" int_num \",\\\"replace\\\":\" json_str \"}}\"\n\
          file_path: {file_rule}\n\
          int_num: /[1-9][0-9]{{0,4}}/\n\
-         json_str: /\"([^\"\\\\]|\\\\[\"\\\\bfnrt]|\\\\u[0-9a-fA-F]{{4}})*\"/\n"
+         json_str: /\"([^\\x00-\\x1f\"\\\\]|\\\\[\"\\\\bfnrt]|\\\\u[0-9a-fA-F]{{4}})*\"/\n"
     )
 }
 
@@ -584,6 +663,15 @@ mod tests {
         let nested = "class Inner:\n\tfunc init():\n\t\tpass\n";
         assert!(find_duplicate_defs(nested, "func init():\n\tpass\n", &prefixes).is_empty());
         assert!(has_line_number_prefix("L6: fn step()"));
+        assert!(has_line_number_prefix("L6#a3: fn step()"));
+
+        let sch = serde_json::json!({
+            "type": "object",
+            "required": ["time_s"],
+            "properties": { "time_s": { "type": "number" } }
+        });
+        assert!(validate_json_against_schema(&serde_json::json!({"time_s": 2.0}), &sch).is_empty());
+        assert!(!validate_json_against_schema(&serde_json::json!({"time_s": "bad"}), &sch).is_empty());
 
         let dir = std::env::temp_dir().join(format!("tsanga_cap_bad_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

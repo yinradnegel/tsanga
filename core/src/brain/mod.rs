@@ -73,6 +73,7 @@ pub fn build_request(
     history: &[ChatMessage],
     gear: ThinkingGear,
     grammar: Option<String>,
+    json_schema: Option<serde_json::Value>,
 ) -> BrainRequest {
     let mut messages = Vec::with_capacity(history.len() + 1);
     messages.push(ChatMessage {
@@ -90,6 +91,7 @@ pub fn build_request(
         min_p: cfg.min_p,
         thinking_param: cfg.thinking_param.clone(),
         grammar,
+        json_schema,
     }
 }
 

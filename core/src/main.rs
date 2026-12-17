@@ -6,6 +6,7 @@ mod capsule;
 mod cli;
 mod config;
 mod context;
+mod eval;
 mod flywheel;
 mod hands;
 mod platform;
@@ -30,6 +31,7 @@ enum Action {
     Map(PathBuf),
     Api(String),
     Replay(PathBuf),
+    Eval { suite: PathBuf, out: Option<PathBuf> },
     Once(String),
     Chat,
 }
@@ -39,6 +41,7 @@ struct CliArgs {
     model_override: Option<String>,
     project_dir: Option<PathBuf>,
     capsules: Vec<String>,
+    schema_arg: Option<String>,
     patch_mode: bool,
     apply_mode: bool,
     auto_yes: bool,
@@ -52,6 +55,7 @@ fn parse_cli(args: &[String]) -> CoreResult<CliArgs> {
     let mut model_override = None;
     let mut project_dir = None;
     let mut capsules = Vec::new();
+    let mut schema_arg = None;
     let mut patch_mode = false;
     let mut apply_mode = false;
     let mut auto_yes = false;
@@ -117,6 +121,12 @@ fn parse_cli(args: &[String]) -> CoreResult<CliArgs> {
                 capsules.push(val.clone());
                 i += 1;
             }
+            "--schema" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing file or JSON after --schema")?;
+                schema_arg = Some(val.clone());
+                i += 1;
+            }
             "--fast" => {
                 gear_override = Some(ThinkingGear::Fast);
                 i += 1;
@@ -147,6 +157,20 @@ fn parse_cli(args: &[String]) -> CoreResult<CliArgs> {
                 action = Action::Replay(PathBuf::from(val));
                 i += 1;
             }
+            "eval" => {
+                i += 1;
+                let val = args.get(i).ok_or("missing suite.jsonl path after eval")?;
+                let suite = PathBuf::from(val);
+                i += 1;
+                let mut out = None;
+                if args.get(i).map(String::as_str) == Some("--out") {
+                    i += 1;
+                    let o = args.get(i).ok_or("missing file path after --out")?;
+                    out = Some(PathBuf::from(o));
+                    i += 1;
+                }
+                action = Action::Eval { suite, out };
+            }
             "-p" | "--once" => {
                 i += 1;
                 let val = args.get(i).ok_or("missing prompt after -p / --once")?;
@@ -164,6 +188,7 @@ fn parse_cli(args: &[String]) -> CoreResult<CliArgs> {
         model_override,
         project_dir,
         capsules,
+        schema_arg,
         patch_mode,
         apply_mode,
         auto_yes,
@@ -257,6 +282,20 @@ fn run() -> CoreResult<()> {
     }
 
     let mut bundle = capsule::SessionBundle::init(&cfg, &args.capsules, args.project_dir.as_deref())?;
+    if let Some(s_arg) = &args.schema_arg {
+        let trimmed = s_arg.trim();
+        let raw_s = if trimmed.starts_with('{') {
+            trimmed.to_string()
+        } else {
+            let p = std::path::Path::new(trimmed);
+            let full = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
+            std::fs::read_to_string(&full)
+                .map_err(|e| format!("failed to read schema {}: {e}", full.display()))?
+        };
+        let val: serde_json::Value = serde_json::from_str(&raw_s)
+            .map_err(|e| format!("invalid --schema JSON: {e}"))?;
+        bundle.output_schema = Some(val);
+    }
     let two_phase_patch = args.patch_mode
         && !matches!(args.gear_override, Some(ThinkingGear::Fast))
         && matches!(cfg.api_compat, config::ApiCompat::Llama)
@@ -282,20 +321,37 @@ fn run() -> CoreResult<()> {
 
     let engine = BrainEngine::connect_or_start(&cfg, &cancel)?;
 
-    match args.action {
+    match &args.action {
+        Action::Eval { suite, out } => {
+            let suite_abs = config::resolve_path(&root, &suite.to_string_lossy());
+            let out_abs = out.as_ref().map(|p| config::resolve_path(&root, &p.to_string_lossy()));
+            let _ = eval::run_suite(
+                &engine,
+                &mut bus,
+                &cfg,
+                &suite_abs,
+                args.project_dir.as_deref(),
+                &args.capsules,
+                gear,
+                out_abs.as_deref(),
+                &cancel,
+            )?;
+        }
         Action::Once(prompt) => {
             let st = if args.patch_mode {
-                pipeline::run_patch_verified(&engine, &mut bus, &cfg, &mut bundle, &patch_opts, &cancel, &prompt)?
+                pipeline::run_patch_verified(&engine, &mut bus, &cfg, &mut bundle, &patch_opts, &cancel, prompt)?
             } else {
                 let prep = bundle.prepare_turn(&prompt, false)?;
                 let tctx = cli::TurnContext {
                     system_prefix: prep.system_override.as_deref(),
                     context_tail: prep.context_tail.as_deref(),
                     grammar: None,
+                    json_schema: bundle.output_schema.as_ref(),
                     pin_context_in_history: false,
                 };
                 let mut history = Vec::new();
-                let (st, _) = cli::run_turn(&engine, &mut bus, &cfg, &mut history, gear, &cancel, &tctx, &prompt, true)?;
+                let (st, content) = cli::run_turn(&engine, &mut bus, &cfg, &mut history, gear, &cancel, &tctx, prompt, true)?;
+                cli::verify_schema_output(bundle.output_schema.as_ref(), &content)?;
                 st
             };
             cli::print_stats_line(&st, &bus);

@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::config::Config;
+use crate::config::{Config, SandboxMode};
 use crate::context;
+use crate::hands::oracle;
 
 #[derive(Debug, Clone)]
 pub struct Capabilities {
@@ -13,6 +14,7 @@ pub struct Capabilities {
     pub capsules: Vec<String>,
     pub ast_languages: Vec<&'static str>,
     pub tools: BTreeMap<String, (PathBuf, bool)>,
+    pub sandbox_status: String,
 }
 
 impl Capabilities {
@@ -21,6 +23,19 @@ impl Capabilities {
         for (k, p) in &cfg.tools {
             tools.insert(k.clone(), (p.clone(), p.is_file()));
         }
+        let sandbox_status = match cfg.sandbox_mode {
+            SandboxMode::Off => "off (host execution)".to_string(),
+            SandboxMode::Auto | SandboxMode::Bwrap => match oracle::detect_bwrap(&cfg.root) {
+                Some(p) => format!("bwrap ({}, net=off, home=hidden)", p.display()),
+                None => {
+                    if matches!(cfg.sandbox_mode, SandboxMode::Bwrap) {
+                        "MISSING (bwrap required by sandbox_mode=bwrap)".to_string()
+                    } else {
+                        "host (bwrap not installed)".to_string()
+                    }
+                }
+            },
+        };
         Self {
             root: cfg.root.clone(),
             has_server_bin: cfg.server_bin.is_file(),
@@ -28,6 +43,7 @@ impl Capabilities {
             capsules: scan_capsules(&cfg.capsules_dir),
             ast_languages: context::supported_languages(),
             tools,
+            sandbox_status,
         }
     }
 
@@ -44,6 +60,7 @@ impl Capabilities {
         println!("mode:     {}", self.mode_label());
         println!("server:   {}", if self.has_server_bin { "ready" } else { "missing" });
         println!("weights:  {}", if self.has_model { "ready" } else { "missing" });
+        println!("sandbox:  {}", self.sandbox_status);
         println!(
             "ast:      {}",
             if self.ast_languages.is_empty() {

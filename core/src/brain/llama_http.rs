@@ -190,7 +190,7 @@ fn build_request_json(req: &BrainRequest, compat: ApiCompat) -> serde_json::Valu
         if matches!(compat, ApiCompat::Llama) {
             obj.insert("min_p".to_string(), serde_json::json!(req.min_p));
             obj.insert("stream_options".to_string(), serde_json::json!({ "include_usage": true }));
-            let allow_thinking = matches!(req.gear, ThinkingGear::Deep) && req.grammar.is_none();
+            let allow_thinking = matches!(req.gear, ThinkingGear::Deep) && req.grammar.is_none() && req.json_schema.is_none();
             if let Some(param) = &req.thinking_param {
                 obj.insert(
                     "chat_template_kwargs".to_string(),
@@ -204,6 +204,18 @@ fn build_request_json(req: &BrainRequest, compat: ApiCompat) -> serde_json::Valu
             } else {
                 obj.insert("response_format".to_string(), serde_json::json!({ "type": "json_object" }));
             }
+        } else if let Some(schema) = &req.json_schema {
+            obj.insert(
+                "response_format".to_string(),
+                serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "tsanga_output",
+                        "strict": true,
+                        "schema": schema
+                    }
+                }),
+            );
         }
     }
     body
@@ -368,37 +380,7 @@ pub fn decode_http_sse<R: Read>(
                 break;
             }
         }
-        let body_str = String::from_utf8_lossy(&acc);
-        let parsed: JsonChatResponse = serde_json::from_str(&body_str)
-            .map_err(|e| format!("malformed JSON response: {e}"))?;
-        if let Some(err) = parsed.error {
-            return Err(format!("server error: {}", err.message.unwrap_or_else(|| "unknown".into())));
-        }
-        if let Some(choice) = parsed.choices.into_iter().next() {
-            resp.finish_reason = choice.finish_reason;
-            if let Some(msg) = choice.message {
-                if let Some(r) = msg.reasoning_content {
-                    if !r.is_empty() {
-                        resp.reasoning = r.clone();
-                        on_chunk(&r, true);
-                    }
-                }
-                if let Some(c) = msg.content {
-                    if !c.is_empty() {
-                        resp.content = c.clone();
-                        on_chunk(&c, false);
-                    }
-                }
-            }
-        }
-        if let Some(t) = parsed.timings {
-            resp.stats.cache_n = t.cache_n.unwrap_or(0);
-            resp.stats.prompt_n = t.prompt_n.unwrap_or(0);
-            resp.stats.prompt_ms = t.prompt_ms.unwrap_or(0.0);
-            resp.stats.predicted_n = t.predicted_n.unwrap_or(0);
-            resp.stats.predicted_per_sec = t.predicted_per_second.unwrap_or(0.0);
-        }
-        return Ok(resp);
+        return parse_json_body(&acc, on_chunk);
     }
 
     let mut sse_acc: Vec<u8> = Vec::with_capacity(4096);
@@ -437,7 +419,9 @@ pub fn decode_http_sse<R: Read>(
             }
             sse_acc.extend_from_slice(&acc[..chunk_len]);
             acc.drain(..chunk_len);
-            drain_sse_lines(&mut sse_acc, &mut resp, on_chunk)?;
+            if !is_json {
+                drain_sse_lines(&mut sse_acc, &mut resp, on_chunk)?;
+            }
 
             if acc.is_empty() {
                 let _ = fill_acc(reader, &mut acc, cancel, deadline)?;
@@ -468,11 +452,49 @@ pub fn decode_http_sse<R: Read>(
         }
     }
 
+    if is_json {
+        return parse_json_body(&sse_acc, on_chunk);
+    }
     if !sse_acc.is_empty() {
         sse_acc.push(b'\n');
         drain_sse_lines(&mut sse_acc, &mut resp, on_chunk)?;
     }
 
+    Ok(resp)
+}
+
+fn parse_json_body(raw: &[u8], on_chunk: &mut dyn FnMut(&str, bool)) -> CoreResult<BrainResponse> {
+    let mut resp = BrainResponse::default();
+    let body_str = String::from_utf8_lossy(raw);
+    let parsed: JsonChatResponse = serde_json::from_str(&body_str)
+        .map_err(|e| format!("malformed JSON response: {e}"))?;
+    if let Some(err) = parsed.error {
+        return Err(format!("server error: {}", err.message.unwrap_or_else(|| "unknown".into())));
+    }
+    if let Some(choice) = parsed.choices.into_iter().next() {
+        resp.finish_reason = choice.finish_reason;
+        if let Some(msg) = choice.message {
+            if let Some(r) = msg.reasoning_content {
+                if !r.is_empty() {
+                    resp.reasoning = r.clone();
+                    on_chunk(&r, true);
+                }
+            }
+            if let Some(c) = msg.content {
+                if !c.is_empty() {
+                    resp.content = c.clone();
+                    on_chunk(&c, false);
+                }
+            }
+        }
+    }
+    if let Some(t) = parsed.timings {
+        resp.stats.cache_n = t.cache_n.unwrap_or(0);
+        resp.stats.prompt_n = t.prompt_n.unwrap_or(0);
+        resp.stats.prompt_ms = t.prompt_ms.unwrap_or(0.0);
+        resp.stats.predicted_n = t.predicted_n.unwrap_or(0);
+        resp.stats.predicted_per_sec = t.predicted_per_second.unwrap_or(0.0);
+    }
     Ok(resp)
 }
 
@@ -653,6 +675,7 @@ mod tests {
             min_p: 0.0,
             thinking_param: Some("enable_thinking".into()),
             grammar: None,
+            json_schema: None,
         };
         let v = build_request_json(&req, ApiCompat::OpenAi);
         assert!(v.get("min_p").is_none());
@@ -664,5 +687,12 @@ mod tests {
         let vg = build_request_json(&req_g, ApiCompat::OpenAi);
         assert!(vg.get("grammar").is_none());
         assert_eq!(vg["response_format"]["type"], "json_object");
+
+        let mut req_s = req_g;
+        req_s.grammar = None;
+        req_s.json_schema = Some(serde_json::json!({"type": "object", "properties": {"ok": {"type": "boolean"}}}));
+        let vs = build_request_json(&req_s, ApiCompat::Llama);
+        assert_eq!(vs["response_format"]["type"], "json_schema");
+        assert_eq!(vs["response_format"]["json_schema"]["strict"], true);
     }
 }

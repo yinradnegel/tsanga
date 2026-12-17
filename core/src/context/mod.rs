@@ -21,6 +21,7 @@ pub struct MetaFileSpec {
 #[derive(Debug, Clone)]
 pub struct ScanRules {
     pub code_exts: BTreeSet<String>,
+    pub scan_all_text: bool,
     pub header_rules: BTreeMap<String, Vec<String>>,
     pub meta_specs: Vec<MetaFileSpec>,
     pub func_prefixes: Vec<String>,
@@ -36,11 +37,15 @@ impl Default for ScanRules {
         }
         Self {
             code_exts,
+            scan_all_text: true,
             header_rules: BTreeMap::new(),
             meta_specs: Vec::new(),
             func_prefixes: vec!["func ".into(), "fn ".into(), "def ".into()],
             inherit_prefixes: vec!["extends ".into()],
-            ignore_dirs: ["target", "build", "dist", "node_modules", "__pycache__"].into_iter().map(str::to_string).collect(),
+            ignore_dirs: ["target", "build", "dist", "node_modules", "__pycache__"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
         }
     }
 }
@@ -51,6 +56,7 @@ pub struct ProjectFile {
     pub abs_path: PathBuf,
     pub symbols: Vec<String>,
     pub class_refs: Vec<String>,
+    pub search_blob: String,
     pub raw_len: usize,
     pub mtime: Option<SystemTime>,
 }
@@ -109,7 +115,7 @@ impl ProjectContext {
         let mut scored: Vec<(usize, &ProjectFile)> = self
             .files
             .iter()
-            .map(|f| (score_file(f, query), f))
+            .map(|f| (score_file(f, query, &self.rules), f))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.rel_path.cmp(&b.1.rel_path)));
         scored.into_iter().map(|(_, f)| f.rel_path.clone()).collect()
@@ -144,7 +150,7 @@ impl ProjectContext {
             .files
             .iter()
             .filter(|f| !is_header_only_file(&f.rel_path, &self.rules) && f.raw_len <= 24_576)
-            .map(|f| (score_file(f, query), f))
+            .map(|f| (score_file(f, query, &self.rules), f))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.rel_path.cmp(&b.1.rel_path)));
 
@@ -222,18 +228,29 @@ impl ProjectContext {
     }
 }
 
+#[cfg(test)]
+pub fn line_hash2(line: &str) -> u8 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in line.trim().as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    ((h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) & 0xff) as u8
+}
+
 fn is_header_only_file(rel_path: &str, rules: &ScanRules) -> bool {
     let ext = Path::new(rel_path).extension().and_then(|e| e.to_str()).unwrap_or("");
     rules.header_rules.contains_key(ext)
 }
 
-fn score_file(f: &ProjectFile, query: &str) -> usize {
+fn score_file(f: &ProjectFile, query: &str, rules: &ScanRules) -> usize {
+    let ext = Path::new(&f.rel_path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    let mut score = if rules.code_exts.contains(ext) { 10 } else { 0 };
     if query.is_empty() {
-        return 0;
+        return score;
     }
     let q_lower = query.to_ascii_lowercase();
     let path_lower = f.rel_path.to_ascii_lowercase();
-    let mut score = 0usize;
     if q_lower.contains(&path_lower) {
         score += 500;
     }
@@ -247,9 +264,14 @@ fn score_file(f: &ProjectFile, query: &str) -> usize {
             }
         }
     }
+    let mut seen_words = BTreeSet::new();
     for word in q_lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        if word.len() >= 3 && f.symbols.iter().any(|s| s.to_ascii_lowercase().contains(word)) {
-            score += 15;
+        if word.len() >= 3 && seen_words.insert(word) {
+            if f.symbols.iter().any(|s| s.to_ascii_lowercase().contains(word)) {
+                score += 18;
+            } else if f.search_blob.contains(word) {
+                score += 12;
+            }
         }
     }
     score
@@ -311,6 +333,85 @@ fn extract_header_lines(src: &str, prefixes: &[String]) -> Vec<String> {
     out
 }
 
+fn extract_generic_outline(ext: &str, raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match ext {
+        "md" => {
+            for (idx, line) in raw.lines().enumerate() {
+                let t = line.trim();
+                if t.starts_with('#') {
+                    out.push(format!("{t} [L{}]", idx + 1));
+                    if out.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+        "csv" | "tsv" => {
+            let mut lines = raw.lines();
+            if let Some(hdr) = lines.next() {
+                let rows = lines.count();
+                let preview: String = hdr.chars().take(120).collect();
+                out.push(format!("columns: {preview} ({rows} rows)"));
+            }
+        }
+        "json" => {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) {
+                let keys: Vec<&str> = map.keys().take(16).map(String::as_str).collect();
+                if !keys.is_empty() {
+                    out.push(format!("keys: {}", keys.join(", ")));
+                }
+            }
+        }
+        "toml" | "ini" | "cfg" | "conf" => {
+            for (idx, line) in raw.lines().enumerate() {
+                let t = line.trim();
+                if (t.starts_with('[') && t.ends_with(']'))
+                    || (!t.starts_with('#') && !t.starts_with(';') && t.contains('='))
+                {
+                    let short: String = t.chars().take(90).collect();
+                    out.push(format!("{short} [L{}]", idx + 1));
+                    if out.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {
+            for (idx, line) in raw.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let is_decl = t.starts_with("fn ")
+                    || t.starts_with("pub ")
+                    || t.starts_with("func ")
+                    || t.starts_with("function ")
+                    || t.starts_with("export ")
+                    || t.starts_with("class ")
+                    || t.starts_with("struct ")
+                    || t.starts_with("enum ")
+                    || t.starts_with("CREATE ")
+                    || t.starts_with("SELECT ");
+                if is_decl || out.len() < 3 {
+                    let short: String = t.chars().take(100).collect();
+                    out.push(format!("{short} [L{}]", idx + 1));
+                    if out.len() >= 14 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        let count = raw.lines().count();
+        if count > 0 {
+            out.push(format!("text ({count} lines)"));
+        }
+    }
+    out
+}
+
 fn extract_refs(symbols: &[String], inherit_prefixes: &[String], raw: &str) -> Vec<String> {
     let mut set = BTreeSet::new();
     for sym in symbols {
@@ -333,6 +434,14 @@ fn extract_refs(symbols: &[String], inherit_prefixes: &[String], raw: &str) -> V
         }
     }
     set.into_iter().collect()
+}
+
+fn build_search_blob(raw: &str) -> String {
+    let mut end = raw.len().min(8192);
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_ascii_lowercase()
 }
 
 fn walk_dir(
@@ -370,7 +479,7 @@ fn walk_dir(
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             let is_header = rules.header_rules.contains_key(ext);
             let is_code = rules.code_exts.contains(ext) && LangKind::from_ext(ext).is_some();
-            if !is_header && !is_code {
+            if !is_header && !is_code && !rules.scan_all_text {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -387,7 +496,13 @@ fn walk_dir(
                     continue;
                 }
             }
-            let Ok(raw) = fs::read_to_string(&path) else {
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            if bytes.iter().take(1024).any(|&b| b == 0) {
+                continue;
+            }
+            let Ok(raw) = String::from_utf8(bytes) else {
                 continue;
             };
             let symbols = if let Some(prefixes) = rules.header_rules.get(ext) {
@@ -395,9 +510,10 @@ fn walk_dir(
             } else if let Some(kind) = LangKind::from_ext(ext) {
                 treesitter::extract_symbols(kind, &raw)
             } else {
-                Vec::new()
+                extract_generic_outline(ext, &raw)
             };
             let class_refs = extract_refs(&symbols, &rules.inherit_prefixes, &raw);
+            let search_blob = build_search_blob(&raw);
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
@@ -408,6 +524,7 @@ fn walk_dir(
                 abs_path: path,
                 symbols,
                 class_refs,
+                search_blob,
                 raw_len: raw.len(),
                 mtime,
             });
@@ -423,6 +540,31 @@ fn is_ignored_dir(name: &str, configured: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scans_mixed_text_csv_markdown_skips_binary_and_ranks_by_content() {
+        let dir = std::env::temp_dir().join(format!("tsanga_univ_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("docs/notes_04.md"), "# Protocol\nRefund deadline is 14 days.\n").unwrap();
+        fs::write(dir.join("data.csv"), "id,price,qty\n1,10.5,3\n").unwrap();
+        fs::write(dir.join("image.bin"), [0u8, 159, 0, 255]).unwrap();
+        fs::write(dir.join("main.c"), "int compute_tax(int x) {\n  return x;\n}\n").unwrap();
+
+        let ctx = ProjectContext::scan(&dir).unwrap();
+        assert_eq!(ctx.files.len(), 3);
+        assert!(ctx.files.iter().all(|f| !f.rel_path.ends_with(".bin")));
+
+        let ranked = ctx.ranked_paths("what is the refund deadline");
+        assert_eq!(ranked.first().map(String::as_str), Some("docs/notes_04.md"));
+
+        let (focused, _) = ctx.select_focused_files("refund deadline", 4096);
+        assert!(focused.contains("L1: # Protocol"));
+        assert_ne!(line_hash2("a"), line_hash2("b"));
+        assert!(focused.contains("Refund deadline is 14 days."));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn scans_with_declarative_rules_and_refreshes() {
@@ -444,7 +586,7 @@ mod tests {
         assert_eq!(ctx.collect_self_classes("scripts/player.gd"), vec!["CharacterBody3D"]);
         assert_eq!(ctx.collect_local_funcs("scripts/player.gd"), vec!["jump"]);
 
-        let (focused, included) = ctx.select_focused_files("edit jump in scripts/player.gd", 150);
+        let (focused, included) = ctx.select_focused_files("edit jump in scripts/player.gd", 170);
         assert!(focused.contains("scripts/player.gd"));
         assert!(included.contains("scripts/player.gd"));
 
@@ -454,7 +596,7 @@ mod tests {
 
         fs::write(dir.join("scripts/enemy.gd"), "extends Node3D\n").unwrap();
         assert!(ctx.refresh().unwrap() >= 1);
-        assert_eq!(ctx.files.len(), 3);
+        assert_eq!(ctx.files.len(), 4);
         let _ = fs::remove_dir_all(&dir);
     }
 }

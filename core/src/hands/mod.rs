@@ -320,6 +320,7 @@ mod tests {
             abs_path: file.clone(),
             symbols: Vec::new(),
             class_refs: Vec::new(),
+            search_blob: String::new(),
             raw_len: orig.len(),
             mtime: None,
         }];

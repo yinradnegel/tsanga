@@ -49,6 +49,7 @@ pub struct BrainRequest {
     pub min_p: f32,
     pub thinking_param: Option<String>,
     pub grammar: Option<String>,
+    pub json_schema: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default)]

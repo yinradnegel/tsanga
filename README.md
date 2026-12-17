@@ -73,6 +73,8 @@ Or compile any custom SDK from JSON (see `examples/capsules/sdk_schema_example.j
 - `--api <ClassName>`: inspect class methods, constructors, properties, constants, and signals from binary capsules
 - `--import-api <kind> <src> <out.cap>`: compile `godot` or `json` SDK schema into `TSCAP001`
 - `--caps`: list detected backends, AST grammars, capsules, and configured tools
+- `--schema <file|json>`: enforce arbitrary JSON Schema output via `response_format` and validate locally
+- `./tsanga eval <suite.jsonl> [--out r.json]`: run repeatable benchmark tasks (JSON assertions, substring checks, schemas, or sandboxed patch oracles)
 - `--model <path>` / `--root <dir>` / `--no-trace` / `--replay <file>`: runtime overrides and trace replay
 
 ## Writing Your Own Capsule
@@ -92,7 +94,7 @@ Text `.cap` files configure scanning, syntax checks, and oracle commands without
   * EvalPlus subset (first 25 tasks, single-pass `--deep` `pass@1`): `21/25 (84.0%)` on HumanEval and `20/25 (80.0%)` on HumanEval+.
 * **Security reality check:**
   * Rust core forbids `unsafe` (`#![forbid(unsafe_code)]`), blocks `..` and symlink traversal, sets `0o700` on `run/`, strips common API key env vars from oracle subprocesses, and executes `oracle_cmd` directly without a shell (requiring `{tool:<name>}` to be explicitly configured in your local config).
-  * `tree-sitter` compiles C parser code, and `oracle_cmd` executes external tools with your normal OS user permissions (no container or `bubblewrap` isolation). Run `--project` and capsules only on repositories and `.cap` files you trust.
+  * On Linux, `sandbox_mode = auto` (or `bwrap`) wraps `oracle_cmd` in `bubblewrap` (`--unshare-net`, read-only system libs, hidden `/home`, writable access restricted to the temp sandbox). When `bwrap` is not installed (or on non-Linux), `oracle_cmd` runs with standard OS user permissions; `tree-sitter` also compiles C parser code. Run `--project` and capsules only on repositories and `.cap` files you trust.
 
 ## License
 [MIT](LICENSE). Transitive crates in `core/Cargo.lock` use permissive licenses (`MIT`, `Apache-2.0`, `BSL-1.0`, `Zlib`, `Unlicense`).

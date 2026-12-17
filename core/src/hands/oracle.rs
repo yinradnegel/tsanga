@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::abi::CoreResult;
+use crate::config::{self, SandboxMode};
 use crate::hands::StagedFile;
 
 #[derive(Debug, Clone)]
@@ -131,13 +132,36 @@ fn copy_project_code(
     Ok(())
 }
 
+pub fn detect_bwrap(root: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let p = config::resolve_executable(root, "bwrap");
+        p.is_file().then_some(p)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = root;
+        None
+    }
+}
+
 pub fn run_oracles(
+    root: &Path,
+    sandbox_mode: SandboxMode,
     tools: &BTreeMap<String, PathBuf>,
     oracles: &[OracleSpec],
     sandbox_dir: &Path,
     staged: &[StagedFile],
     timeout_secs: u64,
 ) -> CoreResult<Vec<String>> {
+    let bwrap_bin = match sandbox_mode {
+        SandboxMode::Off => None,
+        SandboxMode::Auto => detect_bwrap(root),
+        SandboxMode::Bwrap => Some(
+            detect_bwrap(root)
+                .ok_or("sandbox_mode = bwrap requested, but 'bwrap' binary was not found")?,
+        ),
+    };
     let mut all_errors = Vec::new();
     let sandbox_str = sandbox_dir.display().to_string();
 
@@ -181,6 +205,7 @@ pub fn run_oracles(
                 run_single_oracle(
                     &spec.name,
                     Some(&f.rel_path),
+                    bwrap_bin.as_deref(),
                     tool_bin,
                     &args,
                     sandbox_dir,
@@ -203,6 +228,7 @@ pub fn run_oracles(
             run_single_oracle(
                 &spec.name,
                 None,
+                bwrap_bin.as_deref(),
                 tool_bin,
                 &args,
                 sandbox_dir,
@@ -216,9 +242,57 @@ pub fn run_oracles(
     Ok(all_errors)
 }
 
+pub fn build_bwrap_args(bin: &Path, args: &[String], sandbox_dir: &Path) -> Vec<String> {
+    let mut b_args: Vec<String> = vec![
+        "--unshare-net".into(),
+        "--die-with-parent".into(),
+        "--new-session".into(),
+    ];
+    for sys_dir in ["/usr", "/lib", "/lib64", "/bin", "/etc"] {
+        if Path::new(sys_dir).exists() {
+            b_args.extend(["--ro-bind".into(), sys_dir.into(), sys_dir.into()]);
+        }
+    }
+    if let Some(bin_dir) = bin.parent() {
+        let dir_s = bin_dir.display().to_string();
+        if !matches!(dir_s.as_str(), "/usr/bin" | "/bin" | "/usr/local/bin") {
+            b_args.extend(["--ro-bind-try".into(), dir_s.clone(), dir_s]);
+        }
+    }
+    for env_key in ["RUSTUP_HOME", "CARGO_HOME"] {
+        if let Ok(val) = std::env::var(env_key) {
+            if Path::new(&val).exists() {
+                b_args.extend(["--ro-bind-try".into(), val.clone(), val]);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        for sub in [".rustup", ".cargo"] {
+            let p = Path::new(&home).join(sub);
+            if p.exists() {
+                let s = p.display().to_string();
+                b_args.extend(["--ro-bind-try".into(), s.clone(), s]);
+            }
+        }
+    }
+    let sbx = sandbox_dir.display().to_string();
+    b_args.extend([
+        "--proc".into(), "/proc".into(),
+        "--dev".into(), "/dev".into(),
+        "--tmpfs".into(), "/tmp".into(),
+        "--bind".into(), sbx.clone(), sbx.clone(),
+        "--chdir".into(), sbx,
+        "--".into(),
+        bin.display().to_string(),
+    ]);
+    b_args.extend(args.iter().cloned());
+    b_args
+}
+
 fn run_single_oracle(
     oracle_name: &str,
     rel_file: Option<&str>,
+    bwrap_bin: Option<&Path>,
     bin: &Path,
     args: &[String],
     sandbox_dir: &Path,
@@ -226,8 +300,15 @@ fn run_single_oracle(
     timeout_secs: u64,
     errors_out: &mut Vec<String>,
 ) -> CoreResult<()> {
-    let mut cmd = Command::new(bin);
-    cmd.args(args).current_dir(sandbox_dir);
+    let mut cmd = if let Some(bwrap) = bwrap_bin {
+        let mut c = Command::new(bwrap);
+        c.args(build_bwrap_args(bin, args, sandbox_dir));
+        c
+    } else {
+        let mut c = Command::new(bin);
+        c.args(args).current_dir(sandbox_dir);
+        c
+    };
     let (ok, out) = run_with_timeout(&mut cmd, Duration::from_secs(timeout_secs))?;
     let found = extract_marked_errors(&out, error_markers);
     let label = match rel_file {
@@ -372,8 +453,22 @@ mod tests {
             trigger_ext: None,
             error_markers: Vec::new(),
         }];
-        let err = run_oracles(&tools, &specs, Path::new("/tmp"), &[], 5).unwrap_err();
+        let err = run_oracles(Path::new("/tmp"), SandboxMode::Off, &tools, &specs, Path::new("/tmp"), &[], 5).unwrap_err();
         assert!(err.contains("must use {tool:<name>}"));
+    }
+
+    #[test]
+    fn builds_isolated_bwrap_command_without_network_or_home() {
+        let b_args = build_bwrap_args(
+            Path::new("/opt/godot/godot"),
+            &["--headless".into()],
+            Path::new("/tmp/sbx"),
+        );
+        assert!(b_args.contains(&"--unshare-net".to_string()));
+        assert!(b_args.contains(&"--die-with-parent".to_string()));
+        assert!(b_args.contains(&"/opt/godot".to_string()));
+        assert!(b_args.contains(&"/tmp/sbx".to_string()));
+        assert_eq!(b_args.last().map(String::as_str), Some("--headless"));
     }
 
     #[test]

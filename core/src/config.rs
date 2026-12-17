@@ -10,6 +10,13 @@ pub enum ApiCompat {
     OpenAi,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    Auto,
+    Bwrap,
+    Off,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub root: PathBuf,
@@ -24,6 +31,7 @@ pub struct Config {
     pub capsules_dir: PathBuf,
     pub ignore_dirs: Vec<String>,
     pub api_compat: ApiCompat,
+    pub sandbox_mode: SandboxMode,
     pub max_traces: usize,
     pub max_repair_attempts: usize,
     pub startup_timeout_secs: u64,
@@ -80,6 +88,7 @@ impl Config {
             capsules_dir: root.join("capsules"),
             ignore_dirs: ["target", "build", "dist", "node_modules", "__pycache__"].into_iter().map(str::to_string).collect(),
             api_compat: ApiCompat::Llama,
+            sandbox_mode: SandboxMode::Auto,
             max_traces: 20,
             max_repair_attempts: 3,
             startup_timeout_secs: 60,
@@ -118,6 +127,15 @@ impl Config {
     }
 
     pub fn apply_str(&mut self, text: &str) -> CoreResult<()> {
+        let backup = self.clone();
+        let res = self.apply_str_inner(text);
+        if res.is_err() {
+            *self = backup;
+        }
+        res
+    }
+
+    fn apply_str_inner(&mut self, text: &str) -> CoreResult<()> {
         for (idx, line) in text.lines().enumerate() {
             let clean = strip_comment(line).trim();
             if clean.is_empty() {
@@ -148,6 +166,14 @@ impl Config {
                         "llama" => ApiCompat::Llama,
                         "openai" => ApiCompat::OpenAi,
                         _ => return Err(format!("config line {}: api_compat must be llama or openai", idx + 1)),
+                    };
+                }
+                "sandbox_mode" => {
+                    self.sandbox_mode = match val {
+                        "auto" => SandboxMode::Auto,
+                        "bwrap" => SandboxMode::Bwrap,
+                        "off" => SandboxMode::Off,
+                        _ => return Err(format!("config line {}: sandbox_mode must be auto, bwrap, or off", idx + 1)),
                     };
                 }
                 "max_traces" => self.max_traces = parse_num(val, key, idx + 1)?,
@@ -306,5 +332,8 @@ mod tests {
         let mut cfg = Config::defaults(Path::new("/tmp/t"));
         assert!(cfg.apply_str("ctx_size = 0").is_err());
         assert!(cfg.apply_str("tool.bad/name = sh").is_err());
+        assert!(cfg.apply_str("sandbox_mode = invalid").is_err());
+        cfg.apply_str("sandbox_mode = bwrap").unwrap();
+        assert_eq!(cfg.sandbox_mode, SandboxMode::Bwrap);
     }
 }
