@@ -1,189 +1,37 @@
-use std::io::{self, IsTerminal, Read, Write};
+pub mod turn;
+
+use std::io::{self, IsTerminal, Read};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
-use crate::abi::bus::{BusEvent, EventBus};
+use crate::abi::bus::EventBus;
 use crate::abi::capabilities::Capabilities;
-use crate::abi::{BrainStats, ChatMessage, ChatRole, CoreResult, ThinkingGear};
-use crate::brain::{self, BrainEngine};
+use crate::abi::{BrainStats, ChatMessage, CoreResult, ThinkingGear};
+use crate::brain::BrainEngine;
 use crate::capsule::SessionBundle;
 use crate::config::Config;
 use crate::hands::pipeline::{self, PatchOptions};
 
+pub use turn::{TurnContext, accumulate_stats, run_turn, run_turn_dccd, verify_schema_output};
+
 pub fn print_help() {
     println!(
-        "tsanga v0.5\n\
+        "tsanga v{}\n\
          Usage:\n\
-         \ttsanga                                        Interactive REPL (reads stdin if piped)\n\
-         \ttsanga -p \"prompt\"                            Single prompt and exit\n\
-         \ttsanga --caps                                 Show active capabilities\n\
-         \ttsanga --import-api <kind> <src> <out.cap>    Build binary TSCAP001 capsule (kind: godot|json)\n\
-         \ttsanga --map <project_dir>                    Print compressed AST RepoMap\n\
-         \ttsanga --api <ClassName>                      Inspect class methods/signals/constants\n\
-         \ttsanga --replay <file>                        Verify and print an event trace\n\
-         \ttsanga eval <suite.jsonl> [--out r.json]     Run deterministic benchmark suite\n\
-         Flags: --project <dir> | --capsule <name> | --schema <file|json> | --patch | --apply | --yes | --fast | --deep | --no-trace | --model <path> | --root <dir>"
+         \ttsanga                                             Interactive REPL (reads stdin if piped)\n\
+         \ttsanga -p \"prompt\"                                 Single prompt and exit\n\
+         \ttsanga --caps                                      Show active capabilities\n\
+         \ttsanga --import-api <kind> <src> <out.cap>         Build binary TSCAP001 capsule (kind: godot|json)\n\
+         \ttsanga --map <project_dir>                         Print compressed AST RepoMap\n\
+         \ttsanga --api <ClassName>                           Inspect class methods/signals/constants\n\
+         \ttsanga --replay <file>                             Verify and print an event trace\n\
+         \ttsanga eval <suite.jsonl> [--ab] [--out r.json]    Run deterministic benchmark suite\n\
+         Flags: --project <dir> | --capsule <name> | --schema <file|json> | --patch | --apply | --yes | --fast | --deep | --no-trace | --model <path> | --root <dir>",
+        env!("CARGO_PKG_VERSION")
     );
-}
-
-pub struct TurnContext<'a> {
-    pub system_prefix: Option<&'a str>,
-    pub context_tail: Option<&'a str>,
-    pub grammar: Option<&'a str>,
-    pub json_schema: Option<&'a serde_json::Value>,
-    pub pin_context_in_history: bool,
-}
-
-pub fn run_turn(
-    engine: &BrainEngine,
-    bus: &mut EventBus,
-    cfg: &Config,
-    history: &mut Vec<ChatMessage>,
-    gear: ThinkingGear,
-    cancel: &AtomicBool,
-    tctx: &TurnContext<'_>,
-    prompt: &str,
-    stream_to_stdout: bool,
-) -> CoreResult<(BrainStats, String)> {
-    cancel.store(false, Ordering::Relaxed);
-    let tail = tctx.context_tail.filter(|c| !c.is_empty());
-    let schema_hint = tctx
-        .json_schema
-        .and_then(|s| serde_json::to_string(s).ok())
-        .map(|s| format!("Return ONLY valid JSON matching this schema: {s}"));
-    let prompt_with_ctx = match (tail, schema_hint.as_deref()) {
-        (Some(ctx), Some(sh)) => format!("{ctx}\n{sh}\nTask: {prompt}"),
-        (Some(ctx), None) => format!("{ctx}\nTask: {prompt}"),
-        (None, Some(sh)) => format!("{sh}\nTask: {prompt}"),
-        (None, None) => prompt.to_string(),
-    };
-    let stored_prompt = if tctx.pin_context_in_history {
-        prompt_with_ctx.clone()
-    } else {
-        prompt.to_string()
-    };
-    history.push(ChatMessage {
-        role: ChatRole::User,
-        content: stored_prompt,
-    });
-
-    let sys_ref = tctx.system_prefix.unwrap_or(&cfg.system_prompt);
-    let extra_tokens = if tctx.pin_context_in_history {
-        0
-    } else {
-        tail.map_or(0, |c| (c.len() / 2) as u32)
-    };
-    let dropped = brain::trim_history(
-        history,
-        sys_ref,
-        cfg.ctx_size.saturating_sub(extra_tokens),
-        cfg.max_tokens_for(gear),
-    );
-    if dropped > 0 {
-        eprintln!("[context] trimmed {dropped} oldest message(s)");
-    }
-
-    let mut req = brain::build_request(
-        cfg,
-        tctx.system_prefix,
-        history,
-        gear,
-        tctx.grammar.map(str::to_string),
-        tctx.json_schema.cloned(),
-    );
-    if !tctx.pin_context_in_history && tail.is_some() {
-        if let Some(last) = req.messages.last_mut() {
-            last.content = prompt_with_ctx;
-        }
-    }
-    bus.emit(BusEvent::PromptSent {
-        gear: gear.as_str().into(),
-        msg_count: req.messages.len(),
-    });
-
-    let is_tty = io::stdout().is_terminal();
-    let use_ansi = stream_to_stdout && is_tty;
-    let mut in_reasoning = false;
-    let mut printed_stdout = false;
-    let resp = engine.complete(&req, cancel, &mut |chunk, is_reason| {
-        if !stream_to_stdout {
-            return;
-        }
-        if is_reason {
-            if is_tty {
-                if !in_reasoning {
-                    print!("\x1b[2m[think] ");
-                    in_reasoning = true;
-                }
-                print!("{chunk}");
-                let _ = io::stdout().flush();
-                printed_stdout = true;
-            } else {
-                if !in_reasoning {
-                    eprint!("[think] ");
-                    in_reasoning = true;
-                }
-                eprint!("{chunk}");
-                let _ = io::stderr().flush();
-            }
-        } else {
-            if in_reasoning {
-                if is_tty {
-                    println!("\x1b[0m");
-                } else {
-                    eprintln!();
-                }
-                in_reasoning = false;
-            }
-            print!("{chunk}");
-            let _ = io::stdout().flush();
-            printed_stdout = true;
-        }
-    });
-
-    if in_reasoning {
-        if is_tty && use_ansi {
-            print!("\x1b[0m");
-        } else if !is_tty {
-            eprintln!();
-        }
-    }
-    if printed_stdout {
-        println!();
-    }
-
-    match resp {
-        Ok(r) => {
-            if r.finish_reason.as_deref() == Some("length") {
-                eprintln!("[warning] output truncated at max_tokens");
-            }
-            history.push(ChatMessage {
-                role: ChatRole::Assistant,
-                content: r.content.clone(),
-            });
-            bus.emit(BusEvent::ReplyDone {
-                chars: r.content.len(),
-                reasoning_chars: r.reasoning.len(),
-                finish_reason: r.finish_reason.unwrap_or_else(|| "stop".into()),
-                cache_n: r.stats.cache_n,
-                prompt_n: r.stats.prompt_n,
-                predicted_n: r.stats.predicted_n,
-                tok_per_sec_x10: (r.stats.predicted_per_sec * 10.0) as u32,
-            });
-            Ok((r.stats, r.content))
-        }
-        Err(e) => {
-            history.pop();
-            bus.emit(BusEvent::Error {
-                source: engine.name().into(),
-                message: e.clone(),
-            });
-            Err(e)
-        }
-    }
 }
 
 pub fn run_piped(
@@ -214,9 +62,10 @@ pub fn run_piped(
             grammar: None,
             json_schema: bundle.output_schema.as_ref(),
             pin_context_in_history: false,
+            seed: None,
         };
         let mut history = Vec::new();
-        let (st, content) = run_turn(engine, bus, cfg, &mut history, gear, cancel, &tctx, trimmed, true)?;
+        let (st, content) = run_turn_dccd(engine, bus, cfg, &mut history, gear, cancel, &tctx, trimmed, true)?;
         verify_schema_output(bundle.output_schema.as_ref(), &content)?;
         st
     };
@@ -304,8 +153,9 @@ pub fn run_interactive(
                                 grammar: None,
                                 json_schema: bundle.output_schema.as_ref(),
                                 pin_context_in_history: false,
+                                seed: None,
                             };
-                            match run_turn(engine, bus, cfg, &mut history, gear, cancel, &tctx, &block, true) {
+                            match run_turn_dccd(engine, bus, cfg, &mut history, gear, cancel, &tctx, &block, true) {
                                 Ok((st, _)) => last_stats = st,
                                 Err(e) if e == "generation cancelled" => eprintln!("[cancelled]"),
                                 Err(e) => eprintln!("error: {e}"),
@@ -322,8 +172,9 @@ pub fn run_interactive(
                             grammar: None,
                             json_schema: bundle.output_schema.as_ref(),
                             pin_context_in_history: false,
+                            seed: None,
                         };
-                        match run_turn(engine, bus, cfg, &mut history, gear, cancel, &tctx, trimmed, true) {
+                        match run_turn_dccd(engine, bus, cfg, &mut history, gear, cancel, &tctx, trimmed, true) {
                             Ok((st, _)) => last_stats = st,
                             Err(e) if e == "generation cancelled" => eprintln!("[cancelled]"),
                             Err(e) => eprintln!("error: {e}"),
@@ -361,21 +212,6 @@ fn read_multiline_block(rl: &mut DefaultEditor) -> CoreResult<Option<String>> {
         Ok(None)
     } else {
         Ok(Some(joined))
-    }
-}
-
-pub fn verify_schema_output(schema: Option<&serde_json::Value>, content: &str) -> CoreResult<()> {
-    let Some(s) = schema else {
-        return Ok(());
-    };
-    let clean = crate::capsule::extract_json_object(content);
-    let parsed: serde_json::Value = serde_json::from_str(clean)
-        .map_err(|e| format!("schema check failed (invalid JSON): {e}"))?;
-    let errs = crate::capsule::validate_json_against_schema(&parsed, s);
-    if errs.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("schema check failed: {}", errs.join("; ")))
     }
 }
 

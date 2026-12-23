@@ -22,6 +22,8 @@ pub struct Config {
     pub root: PathBuf,
     pub server_bin: PathBuf,
     pub model_path: PathBuf,
+    pub model_name: Option<String>,
+    pub api_key: Option<String>,
     pub endpoint: String,
     pub server_args: Vec<String>,
     pub server_log: PathBuf,
@@ -32,6 +34,7 @@ pub struct Config {
     pub ignore_dirs: Vec<String>,
     pub api_compat: ApiCompat,
     pub sandbox_mode: SandboxMode,
+    pub sandbox_ro_binds: Vec<PathBuf>,
     pub max_traces: usize,
     pub max_repair_attempts: usize,
     pub startup_timeout_secs: u64,
@@ -74,6 +77,8 @@ impl Config {
             root: root.to_path_buf(),
             server_bin: root.join("plugins/llama-vulkan/llama-server"),
             model_path: root.join("weights/model.gguf"),
+            model_name: None,
+            api_key: None,
             endpoint: "unix://run/llm.sock".to_string(),
             server_args: vec![
                 "--jinja".into(),
@@ -89,6 +94,7 @@ impl Config {
             ignore_dirs: ["target", "build", "dist", "node_modules", "__pycache__"].into_iter().map(str::to_string).collect(),
             api_compat: ApiCompat::Llama,
             sandbox_mode: SandboxMode::Auto,
+            sandbox_ro_binds: Vec::new(),
             max_traces: 20,
             max_repair_attempts: 3,
             startup_timeout_secs: 60,
@@ -149,6 +155,18 @@ impl Config {
             match key {
                 "server_bin" => self.server_bin = resolve_executable(&self.root, val),
                 "model_path" => self.model_path = resolve_path(&self.root, val),
+                "model_name" => {
+                    self.model_name = match val {
+                        "" | "none" | "off" => None,
+                        other => Some(other.to_string()),
+                    };
+                }
+                "api_key" => {
+                    self.api_key = match val {
+                        "" | "none" | "off" => None,
+                        other => Some(other.to_string()),
+                    };
+                }
                 "endpoint" => self.endpoint = val.to_string(),
                 "server_args" => {
                     self.server_args = val.split_whitespace().map(str::to_string).collect();
@@ -175,6 +193,14 @@ impl Config {
                         "off" => SandboxMode::Off,
                         _ => return Err(format!("config line {}: sandbox_mode must be auto, bwrap, or off", idx + 1)),
                     };
+                }
+                "sandbox_ro_binds" => {
+                    self.sandbox_ro_binds = val
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| resolve_path(&self.root, s))
+                        .collect();
                 }
                 "max_traces" => self.max_traces = parse_num(val, key, idx + 1)?,
                 "max_repair_attempts" => self.max_repair_attempts = parse_num(val, key, idx + 1)?,
@@ -335,5 +361,13 @@ mod tests {
         assert!(cfg.apply_str("sandbox_mode = invalid").is_err());
         cfg.apply_str("sandbox_mode = bwrap").unwrap();
         assert_eq!(cfg.sandbox_mode, SandboxMode::Bwrap);
+        cfg.apply_str("model_name = qwen3:4b\napi_key = tok123").unwrap();
+        assert_eq!(cfg.model_name.as_deref(), Some("qwen3:4b"));
+        assert_eq!(cfg.api_key.as_deref(), Some("tok123"));
+        cfg.apply_str("model_name = none\napi_key = off").unwrap();
+        assert!(cfg.model_name.is_none());
+        assert!(cfg.api_key.is_none());
+        cfg.apply_str("sandbox_ro_binds = /opt/sdk, vendor/lib").unwrap();
+        assert_eq!(cfg.sandbox_ro_binds.len(), 2);
     }
 }

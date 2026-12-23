@@ -28,12 +28,13 @@ pub fn run_patch_dry(
     cfg: &Config,
     bundle: &mut SessionBundle,
     two_phase: bool,
+    seed: Option<i64>,
     cancel: &AtomicBool,
     prompt: &str,
 ) -> CoreResult<(BrainStats, Result<VerifiedPatchOutput, String>)> {
     let prep = bundle.prepare_turn(prompt, true)?;
     let mut hist: Vec<ChatMessage> = Vec::new();
-    let mut last_stats: BrainStats;
+    let mut total_stats = BrainStats::default();
     let mut raw_json: String;
 
     if two_phase {
@@ -43,11 +44,12 @@ pub fn run_patch_dry(
             grammar: None,
             json_schema: None,
             pin_context_in_history: true,
+            seed,
         };
         let draft_prompt = format!(
             "{prompt}\n\nShow the complete updated function or code block cleanly. Keep thinking concise."
         );
-        let (_, draft_answer) = cli::run_turn(
+        let (st1, draft_answer) = cli::run_turn(
             engine,
             bus,
             cfg,
@@ -58,6 +60,7 @@ pub fn run_patch_dry(
             &draft_prompt,
             false,
         )?;
+        cli::accumulate_stats(&mut total_stats, &st1);
 
         let pack_tctx = TurnContext {
             system_prefix: prep.system_override.as_deref(),
@@ -65,6 +68,7 @@ pub fn run_patch_dry(
             grammar: prep.grammar.as_deref(),
             json_schema: None,
             pin_context_in_history: true,
+            seed,
         };
         let (st2, json_out) = if draft_answer.trim().is_empty() {
             eprintln!("[warning] deep draft produced no final text; packing directly from context");
@@ -75,7 +79,8 @@ pub fn run_patch_dry(
                 grammar: prep.grammar.as_deref(),
                 json_schema: None,
                 pin_context_in_history: true,
-            };
+                seed,
+                };
             let fallback_prompt = format!(
                 "Output ONLY valid JSON matching the schema. Put a short step-by-step plan in \"plan\", then \"edits\" with inclusive 1-based start_line/end_line (not exceeding END FILE line count) and no L-line prefixes (like L6#a3:) in \"replace\".\nTask: {prompt}"
             );
@@ -104,7 +109,7 @@ pub fn run_patch_dry(
                 false,
             )?
         };
-        last_stats = st2;
+        cli::accumulate_stats(&mut total_stats, &st2);
         raw_json = json_out;
     } else {
         let direct_tctx = TurnContext {
@@ -113,6 +118,7 @@ pub fn run_patch_dry(
             grammar: prep.grammar.as_deref(),
             json_schema: None,
             pin_context_in_history: true,
+            seed,
         };
         let direct_prompt = format!(
             "{prompt}\n\nOutput ONLY valid JSON matching the schema with inclusive 1-based start_line/end_line and no L-prefixes in \"replace\"."
@@ -128,10 +134,16 @@ pub fn run_patch_dry(
             &direct_prompt,
             false,
         )?;
-        last_stats = st;
+        cli::accumulate_stats(&mut total_stats, &st);
         raw_json = json_out;
     }
 
+    let first_user_content = hist.first().map(|m| m.content.clone()).unwrap_or_else(|| {
+        match prep.context_tail.as_deref() {
+            Some(ctx) if !ctx.is_empty() => format!("{ctx}\nTask: {prompt}"),
+            _ => prompt.to_string(),
+        }
+    });
     let max_attempts = cfg.max_repair_attempts.max(1);
     let mut final_proposal: Option<PatchProposal> = None;
     let mut final_staged: Vec<StagedFile> = Vec::new();
@@ -153,13 +165,9 @@ pub fn run_patch_dry(
                     break;
                 }
                 let mut repair_hist = Vec::with_capacity(3);
-                let pinned_user = match prep.context_tail.as_deref() {
-                    Some(ctx) if !ctx.is_empty() => format!("{ctx}\nTask: {prompt}"),
-                    _ => prompt.to_string(),
-                };
                 repair_hist.push(ChatMessage {
                     role: crate::abi::ChatRole::User,
-                    content: pinned_user,
+                    content: first_user_content.clone(),
                 });
                 let compact_prev = if raw_json.len() > 600 {
                     let mut end = 600;
@@ -180,8 +188,13 @@ pub fn run_patch_dry(
                 } else {
                     format!("\nValid API signatures:\n- {}", hints.join("\n- "))
                 };
+                let no_change_hint = if errs.iter().any(|e| e.contains("no change")) {
+                    "\nYour previous replacement matched the existing lines unchanged. You MUST modify the buggy code."
+                } else {
+                    ""
+                };
                 let repair_prompt = format!(
-                    "Fix ALL errors below and output ONLY the corrected JSON patch with at least one edit. Never write 'L1:', 'L2:' prefixes in 'replace', and never include lines before start_line (keep any 'func ...' header line if start_line is a function header):\n- {}{hint_block}",
+                    "Fix ALL errors below and output ONLY the corrected JSON patch with at least one edit. Never write 'L1:', 'L2:' prefixes in 'replace', and never include lines before start_line (keep any 'func ...' header line if start_line is a function header):\n- {}{no_change_hint}{hint_block}",
                     errs.join("\n- ")
                 );
                 let repair_tctx = TurnContext {
@@ -190,7 +203,8 @@ pub fn run_patch_dry(
                     grammar: prep.grammar.as_deref(),
                     json_schema: None,
                     pin_context_in_history: true,
-                };
+                    seed,
+                        };
                 let (st_rep, rep_json) = cli::run_turn(
                     engine,
                     bus,
@@ -202,7 +216,7 @@ pub fn run_patch_dry(
                     &repair_prompt,
                     false,
                 )?;
-                last_stats = st_rep;
+                cli::accumulate_stats(&mut total_stats, &st_rep);
                 raw_json = rep_json;
             }
         }
@@ -210,15 +224,15 @@ pub fn run_patch_dry(
 
     let Some(proposal) = final_proposal else {
         return Ok((
-            last_stats,
+            total_stats,
             Err(format!("patch verification failed after {max_attempts} attempt(s): {raw_json}")),
         ));
     };
 
     Ok((
-        last_stats.clone(),
+        total_stats.clone(),
         Ok(VerifiedPatchOutput {
-            stats: last_stats,
+            stats: total_stats,
             proposal,
             staged: final_staged,
         }),
@@ -234,7 +248,7 @@ pub fn run_patch_verified(
     cancel: &AtomicBool,
     prompt: &str,
 ) -> CoreResult<BrainStats> {
-    let (_, dry_res) = run_patch_dry(engine, bus, cfg, bundle, opts.two_phase, cancel, prompt)?;
+    let (_, dry_res) = run_patch_dry(engine, bus, cfg, bundle, opts.two_phase, None, cancel, prompt)?;
     let out = dry_res?;
     let last_stats = out.stats;
     let proposal = out.proposal;
@@ -312,7 +326,7 @@ pub fn run_patch_verified(
     Ok(last_stats)
 }
 
-fn verify_candidate(
+pub fn verify_candidate(
     cfg: &Config,
     bundle: &SessionBundle,
     raw_json: &str,
@@ -340,6 +354,10 @@ fn verify_candidate(
     if staged.is_empty() {
         return Err(vec!["proposed edits produced no change to target files".into()]);
     }
+    let inv_errs = hands::invariants::check_staged_invariants(&staged);
+    if !inv_errs.is_empty() {
+        return Err(inv_errs);
+    }
 
     let work_root = cfg.root.join("run");
     let proj_root = bundle.project.as_ref().map(|p| p.root.as_path());
@@ -356,6 +374,7 @@ fn verify_candidate(
     let oracle_errs = oracle::run_oracles(
         &cfg.root,
         cfg.sandbox_mode,
+        &cfg.sandbox_ro_binds,
         &cfg.tools,
         &bundle.oracles,
         &sandbox.dir,

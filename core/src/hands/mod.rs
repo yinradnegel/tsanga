@@ -1,3 +1,4 @@
+pub mod invariants;
 pub mod oracle;
 pub mod pipeline;
 
@@ -110,6 +111,48 @@ pub fn adapt_indent(block: &str, style: IndentStyle) -> (String, bool) {
     (lines.join("\n"), changed)
 }
 
+fn preserve_base_indent(orig_lines: &[String], start_line: usize, block: &str) -> (String, bool) {
+    let Some(orig_line) = start_line.checked_sub(1).and_then(|i| orig_lines.get(i)) else {
+        return (block.to_string(), false);
+    };
+    let base_len = orig_line
+        .bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count();
+    if base_len == 0 {
+        return (block.to_string(), false);
+    }
+    let base_indent = &orig_line[..base_len];
+    let Some(first_non_empty) = block.lines().find(|l| !l.trim().is_empty()) else {
+        return (block.to_string(), false);
+    };
+    if first_non_empty.starts_with(' ') || first_non_empty.starts_with('\t') {
+        return (block.to_string(), false);
+    }
+    let t = first_non_empty.trim_start();
+    if t.starts_with(['}', ']', ')'])
+        || [
+            "def ", "class ", "fn ", "pub ", "func ", "struct ", "enum ",
+            "impl ", "trait ", "mod ", "#![", "#[",
+        ]
+        .iter()
+        .any(|kw| t.starts_with(kw))
+    {
+        return (block.to_string(), false);
+    }
+    let out: Vec<String> = block
+        .lines()
+        .map(|l| {
+            if l.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{base_indent}{l}")
+            }
+        })
+        .collect();
+    (out.join("\n"), true)
+}
+
 pub fn stage_proposal(
     project_files: &[ProjectFile],
     proposal: &PatchProposal,
@@ -155,7 +198,8 @@ pub fn stage_proposal(
             prev_start = e.start_line;
 
             let (adapted, norm) = adapt_indent(&e.replace, style);
-            if norm {
+            let (adapted, base_fixed) = preserve_base_indent(&lines, e.start_line, &adapted);
+            if norm || base_fixed {
                 any_norm = true;
             }
             let rep_lines: Vec<String> = if adapted.is_empty() {
@@ -320,7 +364,6 @@ mod tests {
             abs_path: file.clone(),
             symbols: Vec::new(),
             class_refs: Vec::new(),
-            search_blob: String::new(),
             raw_len: orig.len(),
             mtime: None,
         }];
@@ -368,5 +411,14 @@ mod tests {
         let (adapted, changed) = adapt_indent("func f():\n  if x:\n    pass", IndentStyle::Tabs);
         assert!(changed);
         assert_eq!(adapted, "func f():\n\tif x:\n\t\tpass");
+
+        let orig = vec!["def f(x):".to_string(), "    return x + 1".to_string()];
+        let (indented, fixed) = preserve_base_indent(&orig, 2, "total = x - 1\nreturn max(0, total)");
+        assert!(fixed);
+        assert_eq!(indented, "    total = x - 1\n    return max(0, total)");
+
+        let (top_kept, top_fixed) = preserve_base_indent(&orig, 2, "def g():\n    pass");
+        assert!(!top_fixed);
+        assert_eq!(top_kept, "def g():\n    pass");
     }
 }

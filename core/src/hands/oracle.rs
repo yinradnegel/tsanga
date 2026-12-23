@@ -148,6 +148,7 @@ pub fn detect_bwrap(root: &Path) -> Option<PathBuf> {
 pub fn run_oracles(
     root: &Path,
     sandbox_mode: SandboxMode,
+    ro_binds: &[PathBuf],
     tools: &BTreeMap<String, PathBuf>,
     oracles: &[OracleSpec],
     sandbox_dir: &Path,
@@ -206,6 +207,7 @@ pub fn run_oracles(
                     &spec.name,
                     Some(&f.rel_path),
                     bwrap_bin.as_deref(),
+                    ro_binds,
                     tool_bin,
                     &args,
                     sandbox_dir,
@@ -229,6 +231,7 @@ pub fn run_oracles(
                 &spec.name,
                 None,
                 bwrap_bin.as_deref(),
+                ro_binds,
                 tool_bin,
                 &args,
                 sandbox_dir,
@@ -242,7 +245,7 @@ pub fn run_oracles(
     Ok(all_errors)
 }
 
-pub fn build_bwrap_args(bin: &Path, args: &[String], sandbox_dir: &Path) -> Vec<String> {
+pub fn build_bwrap_args(bin: &Path, args: &[String], sandbox_dir: &Path, ro_binds: &[PathBuf]) -> Vec<String> {
     let mut b_args: Vec<String> = vec![
         "--unshare-net".into(),
         "--die-with-parent".into(),
@@ -275,6 +278,12 @@ pub fn build_bwrap_args(bin: &Path, args: &[String], sandbox_dir: &Path) -> Vec<
             }
         }
     }
+    for p in ro_binds {
+        if p.exists() {
+            let s = p.display().to_string();
+            b_args.extend(["--ro-bind-try".into(), s.clone(), s]);
+        }
+    }
     let sbx = sandbox_dir.display().to_string();
     b_args.extend([
         "--proc".into(), "/proc".into(),
@@ -293,6 +302,7 @@ fn run_single_oracle(
     oracle_name: &str,
     rel_file: Option<&str>,
     bwrap_bin: Option<&Path>,
+    ro_binds: &[PathBuf],
     bin: &Path,
     args: &[String],
     sandbox_dir: &Path,
@@ -302,7 +312,7 @@ fn run_single_oracle(
 ) -> CoreResult<()> {
     let mut cmd = if let Some(bwrap) = bwrap_bin {
         let mut c = Command::new(bwrap);
-        c.args(build_bwrap_args(bin, args, sandbox_dir));
+        c.args(build_bwrap_args(bin, args, sandbox_dir, ro_binds));
         c
     } else {
         let mut c = Command::new(bin);
@@ -453,16 +463,18 @@ mod tests {
             trigger_ext: None,
             error_markers: Vec::new(),
         }];
-        let err = run_oracles(Path::new("/tmp"), SandboxMode::Off, &tools, &specs, Path::new("/tmp"), &[], 5).unwrap_err();
+        let err = run_oracles(Path::new("/tmp"), SandboxMode::Off, &[], &tools, &specs, Path::new("/tmp"), &[], 5).unwrap_err();
         assert!(err.contains("must use {tool:<name>}"));
     }
 
     #[test]
     fn builds_isolated_bwrap_command_without_network_or_home() {
+        let extra = vec![PathBuf::from("/usr")];
         let b_args = build_bwrap_args(
             Path::new("/opt/godot/godot"),
             &["--headless".into()],
             Path::new("/tmp/sbx"),
+            &extra,
         );
         assert!(b_args.contains(&"--unshare-net".to_string()));
         assert!(b_args.contains(&"--die-with-parent".to_string()));

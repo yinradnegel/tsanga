@@ -50,6 +50,7 @@ pub struct BrainRequest {
     pub thinking_param: Option<String>,
     pub grammar: Option<String>,
     pub json_schema: Option<serde_json::Value>,
+    pub seed: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default)]

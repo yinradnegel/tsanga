@@ -1,5 +1,9 @@
 pub mod api_schema;
+pub mod code_check;
 pub mod importers;
+mod schema_val;
+
+pub use schema_val::validate_json_against_schema;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -165,7 +169,11 @@ impl SessionBundle {
             } else {
                 format!("{cap_name}.cap")
             };
-            let path = cfg.capsules_dir.join(&fname);
+            let path = if fname.contains('/') || fname.contains('\\') {
+                cfg.root.join(&fname)
+            } else {
+                cfg.capsules_dir.join(&fname)
+            };
             if api_schema::is_binary_capsule(&path) {
                 let api = ApiSchema::load(&path)?;
                 loaded_names.push(api.version.clone());
@@ -423,7 +431,10 @@ impl SessionBundle {
 
             if !remaining_text.is_empty() {
                 for dup in find_duplicate_defs(&remaining_text, &edit.replace, &self.func_prefixes) {
-                    errors.push(format!("edit #{n}: replacement duplicates existing '{dup}'"));
+                    errors.push(format!(
+                        "edit #{n}: replacement duplicates existing '{dup}' outside lines {}..={} (omit '{dup}' from replace or expand end_line)",
+                        edit.start_line, edit.end_line
+                    ));
                 }
             }
 
@@ -498,57 +509,6 @@ fn has_line_number_prefix(block: &str) -> bool {
     })
 }
 
-pub fn validate_json_against_schema(val: &serde_json::Value, schema: &serde_json::Value) -> Vec<String> {
-    let mut errs = Vec::new();
-    check_schema_node("$", val, schema, &mut errs);
-    errs
-}
-
-fn check_schema_node(path: &str, val: &serde_json::Value, schema: &serde_json::Value, errs: &mut Vec<String>) {
-    if let Some(expected_ty) = schema.get("type").and_then(|v| v.as_str()) {
-        let ok = match expected_ty {
-            "object" => val.is_object(),
-            "array" => val.is_array(),
-            "string" => val.is_string(),
-            "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
-            "number" => val.is_number(),
-            "boolean" => val.is_boolean(),
-            "null" => val.is_null(),
-            _ => true,
-        };
-        if !ok {
-            errs.push(format!("{path}: expected type '{expected_ty}'"));
-            return;
-        }
-    }
-    if let Some(allowed) = schema.get("enum").and_then(|v| v.as_array()) {
-        if !allowed.iter().any(|a| a == val) {
-            errs.push(format!("{path}: value not in schema enum"));
-        }
-    }
-    if let (Some(obj), Some(req)) = (val.as_object(), schema.get("required").and_then(|v| v.as_array())) {
-        for r in req {
-            if let Some(k) = r.as_str() {
-                if !obj.contains_key(k) {
-                    errs.push(format!("{path}: missing required field '{k}'"));
-                }
-            }
-        }
-    }
-    if let (Some(obj), Some(props)) = (val.as_object(), schema.get("properties").and_then(|v| v.as_object())) {
-        for (k, sub_val) in obj {
-            if let Some(sub_schema) = props.get(k) {
-                check_schema_node(&format!("{path}.{k}"), sub_val, sub_schema, errs);
-            }
-        }
-    }
-    if let (Some(arr), Some(item_schema)) = (val.as_array(), schema.get("items")) {
-        for (i, item) in arr.iter().enumerate() {
-            check_schema_node(&format!("{path}[{i}]"), item, item_schema, errs);
-        }
-    }
-}
-
 fn leading_indent_width(line: &str) -> usize {
     line.bytes()
         .take_while(|b| *b == b' ' || *b == b'\t')
@@ -617,10 +577,11 @@ pub fn build_patch_grammar(files: &[String]) -> String {
     };
     format!(
         "%llguidance {{}}\n\
-         start: \"{{\\\"plan\\\":\" json_str \",\\\"edits\\\":[\" {edits_rule} \"]}}\"\n\
+         start: \"{{\\\"plan\\\":\" plan_str \",\\\"edits\\\":[\" {edits_rule} \"]}}\"\n\
          edit: \"{{\\\"file\\\":\" file_path \",\\\"start_line\\\":\" int_num \",\\\"end_line\\\":\" int_num \",\\\"replace\\\":\" json_str \"}}\"\n\
          file_path: {file_rule}\n\
          int_num: /[1-9][0-9]{{0,4}}/\n\
+         plan_str: /\"([^\\x00-\\x1f\"\\\\]|\\\\[\"\\\\bfnrt]|\\\\u[0-9a-fA-F]{{4}}){{0,200}}\"/\n\
          json_str: /\"([^\\x00-\\x1f\"\\\\]|\\\\[\"\\\\bfnrt]|\\\\u[0-9a-fA-F]{{4}})*\"/\n"
     )
 }
@@ -648,6 +609,8 @@ mod tests {
     fn generates_strict_non_empty_grammar_and_validates_caps() {
         let g = build_patch_grammar(&["src/main.rs".into()]);
         assert!(g.starts_with("%llguidance {}"));
+        assert!(g.contains("plan_str:"));
+        assert!(g.contains("{0,200}"));
         assert!(g.contains("\"\\\"src/main.rs\\\"\""));
         assert!(g.contains("edit (\",\" edit)*"));
         assert!(!g.contains("| edit"));
@@ -667,11 +630,14 @@ mod tests {
 
         let sch = serde_json::json!({
             "type": "object",
+            "additionalProperties": false,
             "required": ["time_s"],
-            "properties": { "time_s": { "type": "number" } }
+            "properties": { "time_s": { "type": "number", "minimum": 0.0 } }
         });
         assert!(validate_json_against_schema(&serde_json::json!({"time_s": 2.0}), &sch).is_empty());
         assert!(!validate_json_against_schema(&serde_json::json!({"time_s": "bad"}), &sch).is_empty());
+        assert!(!validate_json_against_schema(&serde_json::json!({"time_s": -1.0}), &sch).is_empty());
+        assert!(!validate_json_against_schema(&serde_json::json!({"time_s": 2.0, "extra": 1}), &sch).is_empty());
 
         let dir = std::env::temp_dir().join(format!("tsanga_cap_bad_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -679,6 +645,14 @@ mod tests {
         let bad_cap = dir.join("bad.cap");
         fs::write(&bad_cap, "name = test\noracl_cmd = typo\n").unwrap();
         assert!(LangCapsule::load(&bad_cap, "bad").is_err());
+
+        fs::create_dir_all(dir.join("examples/capsules")).unwrap();
+        fs::write(dir.join("examples/capsules/py.cap"), "name = py\nextensions = py\n").unwrap();
+        let cfg = Config::defaults(&dir);
+        let bundle = SessionBundle::init(&cfg, &["examples/capsules/py.cap".into()], None).unwrap();
+        assert_eq!(bundle.loaded_names, vec!["py".to_string()]);
+        assert!(SessionBundle::init(&cfg, &["../evil.cap".into()], None).is_err());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

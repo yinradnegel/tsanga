@@ -1,4 +1,8 @@
+pub mod outline;
+pub mod retrieval;
 pub mod treesitter;
+
+pub use outline::MetaFileSpec;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -6,16 +10,14 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::abi::CoreResult;
+use retrieval::{Bm25Index, ChunkSource};
 use treesitter::LangKind;
+
+const MAX_SCAN_FILES: usize = 4000;
+const MAX_SCAN_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 pub fn supported_languages() -> Vec<&'static str> {
     treesitter::supported_languages()
-}
-
-#[derive(Debug, Clone)]
-pub struct MetaFileSpec {
-    pub file_name: String,
-    pub sections: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,7 +58,6 @@ pub struct ProjectFile {
     pub abs_path: PathBuf,
     pub symbols: Vec<String>,
     pub class_refs: Vec<String>,
-    pub search_blob: String,
     pub raw_len: usize,
     pub mtime: Option<SystemTime>,
 }
@@ -67,6 +68,7 @@ pub struct ProjectContext {
     pub files: Vec<ProjectFile>,
     pub project_meta: String,
     pub rules: ScanRules,
+    bm25: Bm25Index,
 }
 
 impl ProjectContext {
@@ -80,24 +82,29 @@ impl ProjectContext {
         }
         let prev = HashMap::new();
         let mut files = Vec::new();
-        walk_dir(root, root, &rules, &prev, &mut files)?;
+        let mut fresh_texts = HashMap::new();
+        walk_dir(root, root, &rules, &prev, &mut files, &mut fresh_texts)?;
         files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-        let project_meta = read_meta_files(root, &rules.meta_specs);
+        let bm25 = build_bm25_index(&files, &rules, &fresh_texts);
+        let project_meta = outline::read_meta_files(root, &rules.meta_specs);
         Ok(Self {
             root: root.to_path_buf(),
             files,
             project_meta,
             rules,
+            bm25,
         })
     }
 
     pub fn refresh(&mut self) -> CoreResult<usize> {
-        let mut prev: HashMap<PathBuf, ProjectFile> = HashMap::with_capacity(self.files.len());
+        let prev_len = self.files.len();
+        let mut prev: HashMap<PathBuf, ProjectFile> = HashMap::with_capacity(prev_len);
         for f in self.files.drain(..) {
             prev.insert(f.abs_path.clone(), f);
         }
         let mut next = Vec::new();
-        walk_dir(&self.root, &self.root, &self.rules, &prev, &mut next)?;
+        let mut fresh_texts = HashMap::new();
+        walk_dir(&self.root, &self.root, &self.rules, &prev, &mut next, &mut fresh_texts)?;
         next.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
         let changed = next
             .iter()
@@ -107,22 +114,25 @@ impl ProjectContext {
             })
             .count();
         self.files = next;
-        self.project_meta = read_meta_files(&self.root, &self.rules.meta_specs);
+        self.project_meta = outline::read_meta_files(&self.root, &self.rules.meta_specs);
+        if changed > 0 || self.files.len() != prev_len {
+            self.bm25 = build_bm25_index(&self.files, &self.rules, &fresh_texts);
+        }
         Ok(changed)
     }
 
     pub fn ranked_paths(&self, query: &str) -> Vec<String> {
-        let mut scored: Vec<(usize, &ProjectFile)> = self
+        let all_files: Vec<(String, bool)> = self
             .files
             .iter()
-            .map(|f| (score_file(f, query, &self.rules), f))
+            .map(|f| (f.rel_path.clone(), is_code_file(&f.rel_path, &self.rules)))
             .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.rel_path.cmp(&b.1.rel_path)));
-        scored.into_iter().map(|(_, f)| f.rel_path.clone()).collect()
+        self.bm25.ranked_paths(query, &all_files)
     }
 
     pub fn repo_map_excluding(&self, exclude: &BTreeSet<String>, max_bytes: usize) -> String {
-        let mut out = format!("Project root: {}\n", self.root.display());
+        let label = self.root.file_name().and_then(|n| n.to_str()).unwrap_or("project");
+        let mut out = format!("Project: {label}\n");
         if !self.project_meta.is_empty() && out.len() + self.project_meta.len() <= max_bytes {
             out.push_str(&self.project_meta);
         }
@@ -146,39 +156,7 @@ impl ProjectContext {
     }
 
     pub fn select_focused_files(&self, query: &str, max_total_bytes: usize) -> (String, BTreeSet<String>) {
-        let mut scored: Vec<(usize, &ProjectFile)> = self
-            .files
-            .iter()
-            .filter(|f| !is_header_only_file(&f.rel_path, &self.rules) && f.raw_len <= 24_576)
-            .map(|f| (score_file(f, query, &self.rules), f))
-            .collect();
-        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.rel_path.cmp(&b.1.rel_path)));
-
-        let mut out = String::new();
-        let mut included = BTreeSet::new();
-        for (_, f) in scored {
-            let Ok(txt) = fs::read_to_string(&f.abs_path) else {
-                continue;
-            };
-            let lines: Vec<&str> = txt.lines().collect();
-            let line_count = lines.len();
-            let numbered = lines
-                .into_iter()
-                .enumerate()
-                .map(|(i, l)| format!("L{}: {l}", i + 1))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let block = format!(
-                "--- BEGIN FILE: {} ---\n{numbered}\n--- END FILE ({line_count} lines) ---\n",
-                f.rel_path
-            );
-            if out.len() + block.len() > max_total_bytes {
-                continue;
-            }
-            out.push_str(&block);
-            included.insert(f.rel_path.clone());
-        }
-        (out, included)
+        self.bm25.select_focused(query, max_total_bytes)
     }
 
     pub fn collect_class_refs(&self) -> Vec<String> {
@@ -228,188 +206,46 @@ impl ProjectContext {
     }
 }
 
-#[cfg(test)]
-pub fn line_hash2(line: &str) -> u8 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in line.trim().as_bytes() {
-        h ^= *b as u32;
-        h = h.wrapping_mul(0x0100_0193);
+fn build_bm25_index(
+    files: &[ProjectFile],
+    rules: &ScanRules,
+    fresh_texts: &HashMap<PathBuf, String>,
+) -> Bm25Index {
+    let mut loaded: Vec<(usize, &ProjectFile, String)> = Vec::new();
+    for (idx, f) in files.iter().enumerate() {
+        if is_header_only_file(&f.rel_path, rules) {
+            continue;
+        }
+        let text = if let Some(raw) = fresh_texts.get(&f.abs_path) {
+            raw.clone()
+        } else if let Ok(raw) = fs::read_to_string(&f.abs_path) {
+            raw
+        } else {
+            continue;
+        };
+        loaded.push((idx, f, text));
     }
-    ((h ^ (h >> 8) ^ (h >> 16) ^ (h >> 24)) & 0xff) as u8
+    let sources: Vec<ChunkSource<'_>> = loaded
+        .iter()
+        .map(|(idx, f, raw)| ChunkSource {
+            file_idx: *idx,
+            rel_path: &f.rel_path,
+            abs_path: &f.abs_path,
+            is_code: is_code_file(&f.rel_path, rules),
+            raw,
+        })
+        .collect();
+    Bm25Index::build(&sources)
+}
+
+fn is_code_file(rel_path: &str, rules: &ScanRules) -> bool {
+    let ext = Path::new(rel_path).extension().and_then(|e| e.to_str()).unwrap_or("");
+    rules.code_exts.contains(ext)
 }
 
 fn is_header_only_file(rel_path: &str, rules: &ScanRules) -> bool {
     let ext = Path::new(rel_path).extension().and_then(|e| e.to_str()).unwrap_or("");
     rules.header_rules.contains_key(ext)
-}
-
-fn score_file(f: &ProjectFile, query: &str, rules: &ScanRules) -> usize {
-    let ext = Path::new(&f.rel_path).extension().and_then(|e| e.to_str()).unwrap_or("");
-    let mut score = if rules.code_exts.contains(ext) { 10 } else { 0 };
-    if query.is_empty() {
-        return score;
-    }
-    let q_lower = query.to_ascii_lowercase();
-    let path_lower = f.rel_path.to_ascii_lowercase();
-    if q_lower.contains(&path_lower) {
-        score += 500;
-    }
-    if let Some(fname) = Path::new(&path_lower).file_name().and_then(|n| n.to_str()) {
-        if q_lower.contains(fname) {
-            score += 200;
-        }
-        if let Some(stem) = Path::new(fname).file_stem().and_then(|s| s.to_str()) {
-            if stem.len() >= 3 && q_lower.contains(stem) {
-                score += 80;
-            }
-        }
-    }
-    let mut seen_words = BTreeSet::new();
-    for word in q_lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-        if word.len() >= 3 && seen_words.insert(word) {
-            if f.symbols.iter().any(|s| s.to_ascii_lowercase().contains(word)) {
-                score += 18;
-            } else if f.search_blob.contains(word) {
-                score += 12;
-            }
-        }
-    }
-    score
-}
-
-fn read_meta_files(root: &Path, specs: &[MetaFileSpec]) -> String {
-    let mut out = String::new();
-    for spec in specs {
-        let p = root.join(&spec.file_name);
-        let Ok(raw) = fs::read_to_string(&p) else {
-            continue;
-        };
-        let mut section = "";
-        let mut by_section: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for line in raw.lines() {
-            let t = line.trim();
-            if t.starts_with('[') && t.ends_with(']') && t.len() > 2 {
-                section = &t[1..t.len() - 1];
-                continue;
-            }
-            if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
-                continue;
-            }
-            if spec.sections.iter().any(|s| s == section) {
-                if let Some((k, v)) = t.split_once('=') {
-                    let key = k.trim();
-                    let val = v.trim();
-                    if !val.is_empty() && val.len() <= 80 {
-                        by_section
-                            .entry(section.to_string())
-                            .or_default()
-                            .push(format!("{key}={val}"));
-                    } else if val.starts_with('{') {
-                        by_section
-                            .entry(section.to_string())
-                            .or_default()
-                            .push(key.to_string());
-                    }
-                }
-            }
-        }
-        for (sec, items) in by_section {
-            if !items.is_empty() {
-                out.push_str(&format!("[{}:{}] {}\n", spec.file_name, sec, items.join(", ")));
-            }
-        }
-    }
-    out
-}
-
-fn extract_header_lines(src: &str, prefixes: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in src.lines() {
-        let t = line.trim();
-        if prefixes.iter().any(|p| t.starts_with(p.as_str())) {
-            out.push(t.to_string());
-        }
-    }
-    out
-}
-
-fn extract_generic_outline(ext: &str, raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    match ext {
-        "md" => {
-            for (idx, line) in raw.lines().enumerate() {
-                let t = line.trim();
-                if t.starts_with('#') {
-                    out.push(format!("{t} [L{}]", idx + 1));
-                    if out.len() >= 16 {
-                        break;
-                    }
-                }
-            }
-        }
-        "csv" | "tsv" => {
-            let mut lines = raw.lines();
-            if let Some(hdr) = lines.next() {
-                let rows = lines.count();
-                let preview: String = hdr.chars().take(120).collect();
-                out.push(format!("columns: {preview} ({rows} rows)"));
-            }
-        }
-        "json" => {
-            if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) {
-                let keys: Vec<&str> = map.keys().take(16).map(String::as_str).collect();
-                if !keys.is_empty() {
-                    out.push(format!("keys: {}", keys.join(", ")));
-                }
-            }
-        }
-        "toml" | "ini" | "cfg" | "conf" => {
-            for (idx, line) in raw.lines().enumerate() {
-                let t = line.trim();
-                if (t.starts_with('[') && t.ends_with(']'))
-                    || (!t.starts_with('#') && !t.starts_with(';') && t.contains('='))
-                {
-                    let short: String = t.chars().take(90).collect();
-                    out.push(format!("{short} [L{}]", idx + 1));
-                    if out.len() >= 16 {
-                        break;
-                    }
-                }
-            }
-        }
-        _ => {
-            for (idx, line) in raw.lines().enumerate() {
-                let t = line.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                let is_decl = t.starts_with("fn ")
-                    || t.starts_with("pub ")
-                    || t.starts_with("func ")
-                    || t.starts_with("function ")
-                    || t.starts_with("export ")
-                    || t.starts_with("class ")
-                    || t.starts_with("struct ")
-                    || t.starts_with("enum ")
-                    || t.starts_with("CREATE ")
-                    || t.starts_with("SELECT ");
-                if is_decl || out.len() < 3 {
-                    let short: String = t.chars().take(100).collect();
-                    out.push(format!("{short} [L{}]", idx + 1));
-                    if out.len() >= 14 {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if out.is_empty() {
-        let count = raw.lines().count();
-        if count > 0 {
-            out.push(format!("text ({count} lines)"));
-        }
-    }
-    out
 }
 
 fn extract_refs(symbols: &[String], inherit_prefixes: &[String], raw: &str) -> Vec<String> {
@@ -436,29 +272,25 @@ fn extract_refs(symbols: &[String], inherit_prefixes: &[String], raw: &str) -> V
     set.into_iter().collect()
 }
 
-fn build_search_blob(raw: &str) -> String {
-    let mut end = raw.len().min(8192);
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    raw[..end].to_ascii_lowercase()
-}
-
 fn walk_dir(
     root: &Path,
     dir: &Path,
     rules: &ScanRules,
     prev: &HashMap<PathBuf, ProjectFile>,
     out: &mut Vec<ProjectFile>,
+    fresh_texts: &mut HashMap<PathBuf, String>,
 ) -> CoreResult<()> {
-    if out.len() >= 1500 {
+    if out.len() >= MAX_SCAN_FILES {
         return Ok(());
     }
-    let Ok(entries) = fs::read_dir(dir) else {
+    let Ok(entries_iter) = fs::read_dir(dir) else {
         return Ok(());
     };
-    for entry in entries.flatten() {
-        if out.len() >= 1500 {
+    let mut entries: Vec<_> = entries_iter.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        if out.len() >= MAX_SCAN_FILES {
             break;
         }
         let Ok(ft) = entry.file_type() else {
@@ -474,18 +306,18 @@ fn walk_dir(
             if is_ignored_dir(&name_str, &rules.ignore_dirs) {
                 continue;
             }
-            walk_dir(root, &path, rules, prev, out)?;
+            walk_dir(root, &path, rules, prev, out, fresh_texts)?;
         } else if ft.is_file() {
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
             let is_header = rules.header_rules.contains_key(ext);
-            let is_code = rules.code_exts.contains(ext) && LangKind::from_ext(ext).is_some();
+            let is_code = rules.code_exts.contains(ext);
             if !is_header && !is_code && !rules.scan_all_text {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if meta.len() > 512 * 1024 {
+            if meta.len() > MAX_SCAN_FILE_BYTES {
                 continue;
             }
             let mtime = meta.modified().ok();
@@ -506,26 +338,26 @@ fn walk_dir(
                 continue;
             };
             let symbols = if let Some(prefixes) = rules.header_rules.get(ext) {
-                extract_header_lines(&raw, prefixes)
+                outline::extract_header_lines(&raw, prefixes)
             } else if let Some(kind) = LangKind::from_ext(ext) {
                 treesitter::extract_symbols(kind, &raw)
             } else {
-                extract_generic_outline(ext, &raw)
+                outline::extract_generic_outline(ext, &raw)
             };
             let class_refs = extract_refs(&symbols, &rules.inherit_prefixes, &raw);
-            let search_blob = build_search_blob(&raw);
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .replace('\\', "/");
+            let raw_len = raw.len();
+            fresh_texts.insert(path.clone(), raw);
             out.push(ProjectFile {
                 rel_path: rel,
                 abs_path: path,
                 symbols,
                 class_refs,
-                search_blob,
-                raw_len: raw.len(),
+                raw_len,
                 mtime,
             });
         }
@@ -560,7 +392,6 @@ mod tests {
 
         let (focused, _) = ctx.select_focused_files("refund deadline", 4096);
         assert!(focused.contains("L1: # Protocol"));
-        assert_ne!(line_hash2("a"), line_hash2("b"));
         assert!(focused.contains("Refund deadline is 14 days."));
 
         let _ = fs::remove_dir_all(&dir);
@@ -597,6 +428,16 @@ mod tests {
         fs::write(dir.join("scripts/enemy.gd"), "extends Node3D\n").unwrap();
         assert!(ctx.refresh().unwrap() >= 1);
         assert_eq!(ctx.files.len(), 4);
+
+        fs::write(dir.join("main.go"), "package main\nfunc runServer() {}\n").unwrap();
+        let mut go_rules = ScanRules::default();
+        go_rules.code_exts.clear();
+        go_rules.code_exts.insert("go".into());
+        go_rules.scan_all_text = false;
+        let go_ctx = ProjectContext::scan_with_rules(&dir, go_rules).unwrap();
+        assert_eq!(go_ctx.files.len(), 1);
+        assert_eq!(go_ctx.files[0].rel_path, "main.go");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

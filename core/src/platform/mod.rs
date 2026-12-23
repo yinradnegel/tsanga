@@ -94,6 +94,14 @@ impl LocalEndpoint {
         }
     }
 
+    pub fn host_header(&self) -> String {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(_) => "localhost".to_string(),
+            Self::Tcp { host, port } => format!("{host}:{port}"),
+        }
+    }
+
     pub fn server_args(&self) -> Vec<String> {
         match self {
             #[cfg(unix)]

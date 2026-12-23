@@ -31,7 +31,7 @@ enum Action {
     Map(PathBuf),
     Api(String),
     Replay(PathBuf),
-    Eval { suite: PathBuf, out: Option<PathBuf> },
+    Eval { suite: PathBuf, out: Option<PathBuf>, ab: bool },
     Once(String),
     Chat,
 }
@@ -61,6 +61,8 @@ fn parse_cli(args: &[String]) -> CoreResult<CliArgs> {
     let mut auto_yes = false;
     let mut gear_override = None;
     let mut trace_enabled = true;
+    let mut eval_out: Option<PathBuf> = None;
+    let mut eval_ab = false;
     let mut action = Action::Chat;
     let mut i = 1;
 
@@ -158,18 +160,27 @@ fn parse_cli(args: &[String]) -> CoreResult<CliArgs> {
                 i += 1;
             }
             "eval" => {
+                if !matches!(action, Action::Chat) {
+                    return Err("conflicting CLI actions before eval".into());
+                }
                 i += 1;
                 let val = args.get(i).ok_or("missing suite.jsonl path after eval")?;
-                let suite = PathBuf::from(val);
+                action = Action::Eval {
+                    suite: PathBuf::from(val),
+                    out: None,
+                    ab: false,
+                };
                 i += 1;
-                let mut out = None;
-                if args.get(i).map(String::as_str) == Some("--out") {
-                    i += 1;
-                    let o = args.get(i).ok_or("missing file path after --out")?;
-                    out = Some(PathBuf::from(o));
-                    i += 1;
-                }
-                action = Action::Eval { suite, out };
+            }
+            "--out" => {
+                i += 1;
+                let o = args.get(i).ok_or("missing file path after --out")?;
+                eval_out = Some(PathBuf::from(o));
+                i += 1;
+            }
+            "--ab" => {
+                eval_ab = true;
+                i += 1;
             }
             "-p" | "--once" => {
                 i += 1;
@@ -180,6 +191,16 @@ fn parse_cli(args: &[String]) -> CoreResult<CliArgs> {
             other => {
                 return Err(format!("unknown argument: {other} (try --help)"));
             }
+        }
+    }
+
+    if eval_out.is_some() || eval_ab {
+        match &mut action {
+            Action::Eval { out, ab, .. } => {
+                *out = eval_out;
+                *ab = eval_ab;
+            }
+            _ => return Err("--ab and --out require the eval <suite.jsonl> command".into()),
         }
     }
 
@@ -322,20 +343,34 @@ fn run() -> CoreResult<()> {
     let engine = BrainEngine::connect_or_start(&cfg, &cancel)?;
 
     match &args.action {
-        Action::Eval { suite, out } => {
+        Action::Eval { suite, out, ab } => {
             let suite_abs = config::resolve_path(&root, &suite.to_string_lossy());
             let out_abs = out.as_ref().map(|p| config::resolve_path(&root, &p.to_string_lossy()));
-            let _ = eval::run_suite(
-                &engine,
-                &mut bus,
-                &cfg,
-                &suite_abs,
-                args.project_dir.as_deref(),
-                &args.capsules,
-                gear,
-                out_abs.as_deref(),
-                &cancel,
-            )?;
+            if *ab {
+                let _ = eval::ab::run_suite_ab(
+                    &engine,
+                    &mut bus,
+                    &cfg,
+                    &suite_abs,
+                    args.project_dir.as_deref(),
+                    &args.capsules,
+                    gear,
+                    out_abs.as_deref(),
+                    &cancel,
+                )?;
+            } else {
+                let _ = eval::run_suite(
+                    &engine,
+                    &mut bus,
+                    &cfg,
+                    &suite_abs,
+                    args.project_dir.as_deref(),
+                    &args.capsules,
+                    gear,
+                    out_abs.as_deref(),
+                    &cancel,
+                )?;
+            }
         }
         Action::Once(prompt) => {
             let st = if args.patch_mode {
@@ -348,9 +383,10 @@ fn run() -> CoreResult<()> {
                     grammar: None,
                     json_schema: bundle.output_schema.as_ref(),
                     pin_context_in_history: false,
+                    seed: None,
                 };
                 let mut history = Vec::new();
-                let (st, content) = cli::run_turn(&engine, &mut bus, &cfg, &mut history, gear, &cancel, &tctx, prompt, true)?;
+                let (st, content) = cli::run_turn_dccd(&engine, &mut bus, &cfg, &mut history, gear, &cancel, &tctx, prompt, true)?;
                 cli::verify_schema_output(bundle.output_schema.as_ref(), &content)?;
                 st
             };
