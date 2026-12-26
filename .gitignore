@@ -1,6 +1,6 @@
 .directory
 config.local.conf
-core/target/
+/target/
 weights/*.gguf
 plugins/*
 !plugins/.gitkeep

@@ -10,7 +10,8 @@ How it works:
 No Python runtime, Node.js, async runtime, or cloud lock-in.
 
 ## Repository Layout
-- `core/`: Rust source, `Tree-sitter` AST extractors, socket HTTP/SSE client, sandboxed patch pipeline, `eval` harness
+- `src/`: Rust library (`lib.rs`) + thin CLI binary (`main.rs`), `Tree-sitter` AST extractors, socket HTTP/SSE client, sandboxed patch pipeline, `eval` harness
+- `tests/`: end-to-end integration tests using `MockLlm`
 - `examples/capsules/`: declarative capsule templates (`gdscript.cap`, `rust.cap`, `python.cap`, `blender_py.cap`, `sdk_schema_example.json`)
 - `examples/eval/`: cross-domain A/B benchmark suites (`universal_suite.jsonl`, `everyday_suite.jsonl`) and fixtures
 - `capsules/`: active `.cap` files at runtime (git-ignored)
@@ -24,9 +25,9 @@ No Python runtime, Node.js, async runtime, or cloud lock-in.
 ### 1. Build `tsanga`
 Requires stable Rust (`>= 1.85`) and a C compiler (`gcc` or `clang` for `tree-sitter` parsers):
 ```bash
-cargo test --manifest-path core/Cargo.toml
-cargo build --release --manifest-path core/Cargo.toml
-cp core/target/release/tsanga ./tsanga
+cargo test
+cargo build --release
+cp target/release/tsanga ./tsanga
 ```
 
 ### 2. Connect any model
@@ -102,4 +103,4 @@ Text `.cap` files configure scanning, syntax checks, and oracle commands without
   * On Linux, `sandbox_mode = auto` (or `bwrap`) wraps `oracle_cmd` in `bubblewrap` (`--unshare-net`, read-only system libs, optional `sandbox_ro_binds`, hidden `/home`, writable access restricted to the temp sandbox). When `bwrap` is not installed (or on non-Linux), `oracle_cmd` runs with standard OS user permissions; `tree-sitter` also compiles C parser code. Run `--project` and capsules only on repositories and `.cap` files you trust.
 
 ## License
-[MIT](LICENSE). Transitive crates in `core/Cargo.lock` use permissive licenses (`MIT`, `Apache-2.0`, `BSL-1.0`, `Zlib`, `Unlicense`).
+[MIT](LICENSE). Transitive crates in `Cargo.lock` use permissive licenses (`MIT`, `Apache-2.0`, `BSL-1.0`, `Zlib`, `Unlicense`).
