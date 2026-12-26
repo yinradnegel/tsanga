@@ -23,7 +23,7 @@ No Python runtime, Node.js, async runtime, or cloud lock-in.
 ## Quickstart (3 Steps)
 
 ### 1. Build `tsanga`
-Requires stable Rust (`>= 1.85`) and a C compiler (`gcc` or `clang` for `tree-sitter` parsers):
+Requires stable Rust (`>= 1.88`) and a C compiler (`gcc` or `clang` for default `ast` parsers; library-only builds with `--no-default-features` require only `serde` and `serde_json`):
 ```bash
 cargo test
 cargo build --release
@@ -100,7 +100,7 @@ Text `.cap` files configure scanning, syntax checks, and oracle commands without
   * EvalPlus subset (`v0.6`, 25 tasks, single-pass `--deep` `pass@1`): `21/25 (84.0%)` on HumanEval and `20/25 (80.0%)` on HumanEval+.
 * **Security boundaries:**
   * Rust core forbids `unsafe` (`#![forbid(unsafe_code)]`), blocks `..` and symlink traversal, sets `0o700` on `run/`, strips common API key env vars from oracle subprocesses, and executes `oracle_cmd` directly without a shell (requiring `{tool:<name>}` to be explicitly configured in local config).
-  * On Linux, `sandbox_mode = auto` (or `bwrap`) wraps `oracle_cmd` in `bubblewrap` (`--unshare-net`, read-only system libs, optional `sandbox_ro_binds`, hidden `/home`, writable access restricted to the temp sandbox). When `bwrap` is not installed (or on non-Linux), `oracle_cmd` runs with standard OS user permissions; `tree-sitter` also compiles C parser code. Run `--project` and capsules only on repositories and `.cap` files you trust.
+  * On Linux, `sandbox_mode = auto` (or `bwrap`) wraps `oracle_cmd` in `bubblewrap` (`--unshare-net`, read-only system libs, optional comma-separated `sandbox_ro_binds` in `config.conf`/`config.local.conf`, hidden `/home`, writable access restricted to the temp sandbox). When `bwrap` is not installed (or on non-Linux), `oracle_cmd` runs with standard OS user permissions; `tree-sitter` also compiles C parser code. Run `--project` and capsules only on repositories and `.cap` files you trust.
 
 ## License
 [MIT](LICENSE). Transitive crates in `Cargo.lock` use permissive licenses (`MIT`, `Apache-2.0`, `BSL-1.0`, `Zlib`, `Unlicense`).

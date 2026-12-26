@@ -38,6 +38,7 @@ pub struct OracleSpec {
 
 pub struct Sandbox {
     pub dir: PathBuf,
+    prev_touched: Vec<(PathBuf, String)>,
 }
 
 impl Sandbox {
@@ -70,18 +71,35 @@ impl Sandbox {
             copy_project_code(root, root, &dir, allowed_files, &exts, ignore_dirs, &mut copied)?;
         }
 
+        let mut sbx = Self {
+            dir,
+            prev_touched: Vec::new(),
+        };
+        sbx.apply_staged(staged)?;
+        Ok(sbx)
+    }
+
+    pub fn restage(&mut self, staged: &[StagedFile]) -> CoreResult<()> {
+        for (dst, old_text) in self.prev_touched.drain(..) {
+            fs::write(&dst, &old_text)
+                .map_err(|e| format!("failed to reset sandbox file {}: {e}", dst.display()))?;
+        }
+        self.apply_staged(staged)
+    }
+
+    fn apply_staged(&mut self, staged: &[StagedFile]) -> CoreResult<()> {
         for s in staged {
             let rel = crate::patch::validate_rel_path(&s.rel_path)?;
-            let dst = dir.join(rel);
+            let dst = self.dir.join(rel);
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create sandbox parent {}: {e}", parent.display()))?;
             }
+            self.prev_touched.push((dst.clone(), s.old_text.clone()));
             fs::write(&dst, &s.new_text)
                 .map_err(|e| format!("failed to write sandbox file {}: {e}", dst.display()))?;
         }
-
-        Ok(Self { dir })
+        Ok(())
     }
 }
 

@@ -304,7 +304,7 @@ impl Bm25Index {
             }
             let ch = &self.chunks[chunk_idx];
             if max_score > 0.0 && !file_ranges.is_empty() {
-                let threshold = if ch.whole { max_score * 0.08 } else { max_score * 0.15 };
+                let threshold = if ch.whole { max_score * 0.08 } else { max_score * 0.10 };
                 if score < threshold {
                     continue;
                 }

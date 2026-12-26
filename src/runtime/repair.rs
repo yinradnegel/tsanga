@@ -51,9 +51,10 @@ pub fn run_patch_dry(
     let max_attempts = rt.cfg.max_repair_attempts.max(1);
     let mut final_proposal: Option<PatchProposal> = None;
     let mut final_staged: Vec<StagedFile> = Vec::new();
+    let mut reusable_sandbox: Option<bwrap::Sandbox> = None;
 
     for attempt in 1..=max_attempts {
-        match verify_candidate(rt.cfg, bundle, &raw_json) {
+        match verify_with_sandbox(rt.cfg, bundle, &raw_json, &mut reusable_sandbox) {
             Ok((proposal, staged)) => {
                 final_proposal = Some(proposal);
                 final_staged = staged;
@@ -185,8 +186,8 @@ fn run_repair_attempt(
         role: ChatRole::User,
         content: fail.first_user_content.to_string(),
     });
-    let compact_prev = if fail.prev_json.len() > 600 {
-        let mut end = 600;
+    let compact_prev = if fail.prev_json.len() > 1200 {
+        let mut end = 1200;
         while end > 0 && !fail.prev_json.is_char_boundary(end) {
             end -= 1;
         }
@@ -305,7 +306,7 @@ pub fn run_patch_verified(
         &verified_edits,
         &oracle_tag,
     )?;
-    println!("[flywheel] saved verified sample -> {}", saved.display());
+    println!("[verified] saved sample -> {}", saved.display());
 
     Ok(last_stats)
 }
@@ -314,6 +315,16 @@ pub fn verify_candidate(
     cfg: &Config,
     bundle: &SessionBundle,
     raw_json: &str,
+) -> Result<(PatchProposal, Vec<StagedFile>), Vec<String>> {
+    let mut one_shot = None;
+    verify_with_sandbox(cfg, bundle, raw_json, &mut one_shot)
+}
+
+fn verify_with_sandbox(
+    cfg: &Config,
+    bundle: &SessionBundle,
+    raw_json: &str,
+    reusable_sandbox: &mut Option<bwrap::Sandbox>,
 ) -> Result<(PatchProposal, Vec<StagedFile>), Vec<String>> {
     let proposal = bundle
         .parse_proposal(raw_json)
@@ -343,17 +354,28 @@ pub fn verify_candidate(
         return Err(inv_errs);
     }
 
-    let work_root = cfg.root.join("run");
-    let proj_root = bundle.project.as_ref().map(|p| p.root.as_path());
-    let sandbox = bwrap::Sandbox::create(
-        proj_root,
-        &staged,
-        &work_root,
-        &bundle.sandbox_files,
-        &bundle.sandbox_exts,
-        &cfg.ignore_dirs,
-    )
-    .map_err(|e| vec![e])?;
+    let sandbox_dir = match reusable_sandbox.as_mut() {
+        Some(sbx) => {
+            sbx.restage(&staged).map_err(|e| vec![e])?;
+            sbx.dir.clone()
+        }
+        None => {
+            let work_root = cfg.root.join("run");
+            let proj_root = bundle.project.as_ref().map(|p| p.root.as_path());
+            let sbx = bwrap::Sandbox::create(
+                proj_root,
+                &staged,
+                &work_root,
+                &bundle.sandbox_files,
+                &bundle.sandbox_exts,
+                &cfg.ignore_dirs,
+            )
+            .map_err(|e| vec![e])?;
+            let dir = sbx.dir.clone();
+            *reusable_sandbox = Some(sbx);
+            dir
+        }
+    };
 
     let policy = SandboxPolicy {
         root: &cfg.root,
@@ -362,7 +384,7 @@ pub fn verify_candidate(
         tools: &cfg.tools,
         timeout_secs: cfg.oracle_timeout_secs,
     };
-    let oracle_errs = bwrap::run_oracles(&policy, &bundle.oracles, &sandbox.dir, &staged)
+    let oracle_errs = bwrap::run_oracles(&policy, &bundle.oracles, &sandbox_dir, &staged)
         .map_err(|e| vec![e])?;
 
     if oracle_errs.is_empty() {

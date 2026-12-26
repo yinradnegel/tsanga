@@ -345,7 +345,12 @@ fn walk_dir(
             let symbols = if let Some(prefixes) = rules.header_rules.get(ext) {
                 outline::extract_header_lines(&raw, prefixes)
             } else if let Some(kind) = LangKind::from_ext(ext) {
-                ast::extract_symbols(kind, &raw)
+                let ast_syms = ast::extract_symbols(kind, &raw);
+                if ast_syms.is_empty() {
+                    outline::extract_generic_outline(ext, &raw)
+                } else {
+                    ast_syms
+                }
             } else {
                 outline::extract_generic_outline(ext, &raw)
             };

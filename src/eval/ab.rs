@@ -6,10 +6,10 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::types::{BrainStats, ChatMessage, CoreResult, ThinkingGear};
-use crate::runtime::{self, RuntimeCtx, SessionBundle, TurnContext, repair};
+use crate::runtime::{self, RuntimeCtx, TurnContext, repair};
 
 use crate::config;
-use crate::eval::{self, EvalCase, EvalCaseResult, EvalReport, EvalRunOpts};
+use crate::eval::{self, BundleCache, EvalCase, EvalCaseResult, EvalReport, EvalRunOpts};
 
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,6 +57,7 @@ pub fn run_suite_ab(rt: &mut RuntimeCtx<'_>, opts: &EvalRunOpts<'_>) -> CoreResu
     let cases = eval::load_suite(opts.suite_path)?;
     let suite_start = Instant::now();
     let mut bare_results: Vec<BareCaseResult> = Vec::with_capacity(cases.len());
+    let mut cache = BundleCache::new();
 
     println!("=== PASS A: BARE BASELINE ({} cases) ===", cases.len());
     for (idx, case) in cases.iter().enumerate() {
@@ -73,7 +74,7 @@ pub fn run_suite_ab(rt: &mut RuntimeCtx<'_>, opts: &EvalRunOpts<'_>) -> CoreResu
         };
 
         let t0 = Instant::now();
-        let res = evaluate_bare(rt, case, proj_ref, caps, gear);
+        let res = evaluate_bare(rt, &mut cache, case, proj_ref, caps, gear);
         let elapsed_ms = t0.elapsed().as_millis();
 
         let (passed, stats, reason) = match res {
@@ -119,7 +120,7 @@ pub fn run_suite_ab(rt: &mut RuntimeCtx<'_>, opts: &EvalRunOpts<'_>) -> CoreResu
         };
 
         let t0 = Instant::now();
-        let res = eval::evaluate_one(rt, case, proj_ref, caps, gear);
+        let res = eval::evaluate_one(rt, &mut cache, case, proj_ref, caps, gear);
         let elapsed_ms = t0.elapsed().as_millis();
 
         let (passed, stats, reason) = match res {
@@ -185,6 +186,7 @@ pub fn run_suite_ab(rt: &mut RuntimeCtx<'_>, opts: &EvalRunOpts<'_>) -> CoreResu
 
 fn evaluate_bare(
     rt: &mut RuntimeCtx<'_>,
+    cache: &mut BundleCache,
     case: &EvalCase,
     proj_ref: Option<&Path>,
     caps: &[String],
@@ -231,8 +233,8 @@ fn evaluate_bare(
             seed: case.seed,
         };
         let (st, content) = runtime::run_turn(rt, &mut history, gear, &tctx, &bare_prompt, false)?;
-        let verify_bundle = SessionBundle::init(rt.cfg, caps, proj_ref)?;
-        match repair::verify_candidate(rt.cfg, &verify_bundle, &content) {
+        let verify_bundle = eval::get_or_init_bundle(cache, rt.cfg, caps, proj_ref)?;
+        match repair::verify_candidate(rt.cfg, verify_bundle, &content) {
             Ok((_prop, staged)) => {
                 let merged: String = staged.iter().map(|s| s.new_text.as_str()).collect::<Vec<_>>().join("\n");
                 return Ok((st, eval::check_text_expectations(case, &merged)));

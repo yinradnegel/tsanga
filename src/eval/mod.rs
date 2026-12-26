@@ -1,5 +1,6 @@
 pub mod ab;
 
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -132,6 +133,8 @@ pub fn write_report(out_path: Option<&Path>, report: &EvalReport) -> CoreResult<
     Ok(())
 }
 
+pub(crate) type BundleCache = HashMap<(Option<PathBuf>, Vec<String>), SessionBundle>;
+
 pub fn run_suite(rt: &mut RuntimeCtx<'_>, opts: &EvalRunOpts<'_>) -> CoreResult<EvalReport> {
     let cases = load_suite(opts.suite_path)?;
     let suite_start = Instant::now();
@@ -139,6 +142,7 @@ pub fn run_suite(rt: &mut RuntimeCtx<'_>, opts: &EvalRunOpts<'_>) -> CoreResult<
     let mut passed_count = 0usize;
     let mut spd_sum = 0.0f64;
     let mut spd_cnt = 0usize;
+    let mut cache = BundleCache::new();
 
     for (idx, case) in cases.iter().enumerate() {
         let t0 = Instant::now();
@@ -154,7 +158,7 @@ pub fn run_suite(rt: &mut RuntimeCtx<'_>, opts: &EvalRunOpts<'_>) -> CoreResult<
             case.capsules.as_slice()
         };
 
-        let eval_res = evaluate_one(rt, case, proj_ref, caps, gear);
+        let eval_res = evaluate_one(rt, &mut cache, case, proj_ref, caps, gear);
         let elapsed_ms = t0.elapsed().as_millis();
 
         let (passed, stats, reason) = match eval_res {
@@ -223,19 +227,36 @@ pub fn run_suite(rt: &mut RuntimeCtx<'_>, opts: &EvalRunOpts<'_>) -> CoreResult<
     Ok(report)
 }
 
+pub(crate) fn get_or_init_bundle<'a>(
+    cache: &'a mut BundleCache,
+    cfg: &config::Config,
+    caps: &[String],
+    proj_ref: Option<&Path>,
+) -> CoreResult<&'a mut SessionBundle> {
+    let key = (proj_ref.map(Path::to_path_buf), caps.to_vec());
+    match cache.entry(key) {
+        std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
+        std::collections::hash_map::Entry::Vacant(e) => {
+            let bundle = SessionBundle::init(cfg, caps, proj_ref)?;
+            Ok(e.insert(bundle))
+        }
+    }
+}
+
 pub(crate) fn evaluate_one(
     rt: &mut RuntimeCtx<'_>,
+    cache: &mut BundleCache,
     case: &EvalCase,
     proj_ref: Option<&Path>,
     caps: &[String],
     gear: ThinkingGear,
 ) -> CoreResult<(BrainStats, Option<String>)> {
-    let mut bundle = SessionBundle::init(rt.cfg, caps, proj_ref)?;
+    let bundle = get_or_init_bundle(cache, rt.cfg, caps, proj_ref)?;
     if case.patch_mode {
         let two_phase = !matches!(gear, ThinkingGear::Fast)
             && matches!(rt.cfg.api_compat, config::ApiCompat::Llama)
             && rt.cfg.thinking_param.is_some();
-        let (stats, dry_res) = repair::run_patch_dry(rt, &mut bundle, two_phase, case.seed, &case.prompt)?;
+        let (stats, dry_res) = repair::run_patch_dry(rt, bundle, two_phase, case.seed, &case.prompt)?;
         match dry_res {
             Ok(out) => {
                 let merged: String = out.staged.iter().map(|s| s.new_text.as_str()).collect::<Vec<_>>().join("\n");

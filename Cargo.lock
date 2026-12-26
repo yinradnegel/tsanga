@@ -356,7 +356,7 @@ dependencies = [
 
 [[package]]
 name = "tsanga"
-version = "0.8.0-dev"
+version = "0.8.0"
 dependencies = [
  "ctrlc",
  "rustyline",

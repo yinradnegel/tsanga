@@ -409,7 +409,7 @@ impl ApiSchema {
             .filter_map(|name| self.find_class(name))
             .flat_map(|c| c.properties.iter())
             .filter_map(|p| p.split(':').nth(1).map(str::trim))
-            .filter(|ty| !ty.is_empty() && !matches!(*ty, "int" | "float" | "bool" | "String"))
+            .filter(|ty| !matches!(*ty, "String" | "str") && ty.starts_with(|c: char| c.is_ascii_uppercase()))
             .map(str::to_string)
             .collect();
         for ty in prop_types {

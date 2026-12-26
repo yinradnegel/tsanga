@@ -12,9 +12,9 @@
 - `config.rs` — atomic `key = value` loader (`config.conf` + `config.local.conf`), bounds validation, generic `tool.<name>` registry.
 - `llm/` — `LlmClient` port trait (`mod.rs`), token-budgeted history trimmer, HTTP/SSE wire decoder (`sse.rs`), and server/endpoint client (`http.rs`).
 - `index/` — incremental `mtime`-cached project scanner (`mod.rs`), metadata/outline extractors (`outline.rs`), BM25 line-window chunk retriever (`bm25.rs`), and `Tree-sitter` AST signature extractor (`ast.rs`).
-- `sdk/` — bounded `TSCAP001` API schema (`mod.rs`), Godot/JSON schema importers (`import_godot.rs`, `import_json.rs`), and static call checker (`call_check.rs`).
+- `sdk/` — bounded `TSCAP001` API schema & query selector (`mod.rs`), Godot/JSON schema importers (`import_godot.rs`, `import_json.rs`), and static call checker (`call_check.rs`).
 - `policy/` — declarative `.cap` profile loader (`mod.rs`), JSON Schema validator (`json_schema.rs`), and `%llguidance` grammar builder (`grammar.rs`).
-- `patch/` — path traversal & symlink checks, base/tab/space indentation normalization, atomic backup commit (`mod.rs`), and anti-cheat invariants (`invariants.rs`).
+- `patch/` — `PatchProposal` types, path traversal & symlink checks, base/tab/space indentation normalization, atomic backup commit (`mod.rs`), and anti-cheat invariants (`invariants.rs`).
 - `sandbox/` — local Unix `0o700` / TCP transport and worker process guard (`mod.rs`), plus capability-gated `bwrap` oracle runner (`bwrap.rs`).
 - `runtime/` — session & context assembler (`mod.rs`), single-turn & two-phase DCCD schema runner (`turn.rs`), and verified patch repair loop (`repair.rs`).
 - `trace/` — rotating JSONL event traces (`mod.rs`), runtime capability probe (`probe.rs`), and verified dataset log (`verified.rs`).

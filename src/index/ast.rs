@@ -1,3 +1,4 @@
+#[cfg(feature = "ast")]
 use tree_sitter::{Node, Parser};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +68,7 @@ pub fn extract_symbols(kind: LangKind, source: &str) -> Vec<String> {
     }
 }
 
+#[cfg(feature = "ast")]
 fn collect_node(kind: LangKind, node: Node<'_>, src: &str, depth: usize, out: &mut Vec<String>) {
     let indent = "  ".repeat(depth.min(4));
     let k = node.kind();
@@ -157,6 +159,7 @@ fn collect_node(kind: LangKind, node: Node<'_>, src: &str, depth: usize, out: &m
     recurse_children(kind, node, src, depth, out);
 }
 
+#[cfg(feature = "ast")]
 fn recurse_children(kind: LangKind, node: Node<'_>, src: &str, depth: usize, out: &mut Vec<String>) {
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
@@ -164,10 +167,12 @@ fn recurse_children(kind: LangKind, node: Node<'_>, src: &str, depth: usize, out
     }
 }
 
+#[cfg(feature = "ast")]
 fn node_slice<'a>(node: Node<'_>, src: &'a str) -> &'a str {
     src.get(node.start_byte()..node.end_byte()).unwrap_or("")
 }
 
+#[cfg(feature = "ast")]
 fn header_before_body(node: Node<'_>, src: &str) -> String {
     if let Some(body) = node.child_by_field_name("body")
         && let Some(slice) = src.get(node.start_byte()..body.start_byte()) {
@@ -179,11 +184,12 @@ fn header_before_body(node: Node<'_>, src: &str) -> String {
     first_line(node_slice(node, src)).to_string()
 }
 
+#[cfg(feature = "ast")]
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("").trim()
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "ast"))]
 mod tests {
     use super::*;
 
